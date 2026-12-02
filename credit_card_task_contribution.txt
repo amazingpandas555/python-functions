@@ -1,0 +1,77 @@
+Tab 7 — Overall Credit Card Task Contribution by Population
+
+Performance period: November 2025 – October 2026. Each task is mapped to the preceding month-end population snapshot.
+
+WITH TASKS AS (
+    SELECT
+        MEMBER_ID,
+        TASK_NAME,
+        LAST_DAY(DATEADD(MONTH, -1, TASK_DATE)) AS POP_DATE
+    FROM RAW_TASKS
+    WHERE CRC_FLAG = 1
+      AND TASK_DATE >= '2025-11-01'
+      AND TASK_DATE <  '2026-11-01'
+)
+SELECT
+    T.TASK_NAME,
+    COUNT(*) AS TOTAL_TASK_COUNT,
+    SUM(IFF(P.TASK_FLAG_12M = 1, 1, 0)) AS POP1_TASK_COUNT,
+    SUM(IFF(P.TASK_FLAG_12M = 0, 1, 0)) AS POP2_TASK_COUNT,
+    ROUND(100.0 * POP1_TASK_COUNT /
+          NULLIF(TOTAL_TASK_COUNT, 0), 2) AS POP1_PCT,
+    ROUND(100.0 * POP2_TASK_COUNT /
+          NULLIF(TOTAL_TASK_COUNT, 0), 2) AS POP2_PCT
+FROM TASKS T
+INNER JOIN MEMBER_MONTHLY_POP P
+    ON T.MEMBER_ID = P.MEMBER_ID
+    AND T.POP_DATE = P.POP_DATE
+GROUP BY T.TASK_NAME
+ORDER BY TOTAL_TASK_COUNT DESC;
+
+Tab 8 — Monthly Credit Card Task Contribution by Population
+
+Same analysis, broken down by individual population snapshot and performance month.
+
+WITH TASKS AS (
+    SELECT
+        MEMBER_ID,
+        TASK_NAME,
+        LAST_DAY(DATEADD(MONTH, -1, TASK_DATE)) AS POP_DATE,
+        DATE_TRUNC('MONTH', TASK_DATE)::DATE AS PERFORMANCE_MONTH
+    FROM RAW_TASKS
+    WHERE CRC_FLAG = 1
+      AND TASK_DATE >= '2025-11-01'
+      AND TASK_DATE <  '2026-11-01'
+)
+SELECT
+    T.POP_DATE,
+    T.PERFORMANCE_MONTH,
+    T.TASK_NAME,
+    COUNT(*) AS TOTAL_TASK_COUNT,
+    SUM(IFF(P.TASK_FLAG_12M = 1, 1, 0)) AS POP1_TASK_COUNT,
+    SUM(IFF(P.TASK_FLAG_12M = 0, 1, 0)) AS POP2_TASK_COUNT,
+    ROUND(100.0 * POP1_TASK_COUNT /
+          NULLIF(TOTAL_TASK_COUNT, 0), 2) AS POP1_PCT,
+    ROUND(100.0 * POP2_TASK_COUNT /
+          NULLIF(TOTAL_TASK_COUNT, 0), 2) AS POP2_PCT
+FROM TASKS T
+INNER JOIN MEMBER_MONTHLY_POP P
+    ON T.MEMBER_ID = P.MEMBER_ID
+    AND T.POP_DATE = P.POP_DATE
+GROUP BY
+    T.POP_DATE,
+    T.PERFORMANCE_MONTH,
+    T.TASK_NAME
+ORDER BY
+    T.POP_DATE,
+    TOTAL_TASK_COUNT DESC;
+
+Assumptions and validation:
+
+* Replace the illustrative table and column names with your actual names.
+* TASK_FLAG_12M is based exclusively on historical Credit Card activity.
+* Each raw record represents one completed task.
+* The INNER JOIN excludes members not eligible in the corresponding population snapshot.
+* For every output row, Pop 1 and Pop 2 counts must add up to the total task count, and their percentages should sum to 100% (subject to rounding).
+
+Both queries are read-only and reuse your existing two tables.
