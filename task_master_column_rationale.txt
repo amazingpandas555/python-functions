@@ -1,0 +1,443 @@
+======================================================================
+TASK MASTER: PURPOSE, MODELING APPLICATION AND CROSS-PRODUCT REUSE
+======================================================================
+
+1. WHY EXTEND THE EXISTING TASK LIST?
+----------------------------------------------------------------------
+
+Whenever we develop a model for a new product, we need to answer
+two fundamental questions:
+
+  1. What should we predict? (Target design)
+  2. What information could help us predict it? (Feature design)
+
+Rather than starting directly with raw task names and available
+features, we can extend the existing task list with eight columns.
+Each column should contribute to a practical modeling decision.
+
+The aim is to establish a lightweight, reusable development template
+while building the Credit Card model, and subsequently refine and
+reuse it for Debit Cards, Consumer Lending and other products.
+
+All examples and numerical illustrations below are hypothetical.
+They are not validated task definitions, feature availability findings
+or actual model results.
+
+
+2. LIFECYCLE_STAGE: DISCOVER COMMON FEATURE FAMILIES
+----------------------------------------------------------------------
+
+Question: Where does this task fit in the customer journey?
+
+Example: Credit Card onboarding
+
+  Activate Credit Card
+  Inquire Card Delivery
+  Set Initial PIN
+
+These tasks can be categorized under Onboarding & Activation.
+
+Instead of discovering features independently for every task, we can
+first identify common candidate feature families:
+
+  - Days since account opening
+  - Days since card issuance
+  - Card delivery status
+  - Activation status
+  - Recent onboarding activities
+
+We can then add task-specific features where necessary.
+
+Across products, onboarding may involve card activation, account
+setup or loan repayment setup. The tasks differ, but certain feature
+concepts, such as time since acquisition and setup status, recur.
+
+Final benefit:
+  More structured customer journey analysis, reusable feature families
+  and reduced duplication of feature discovery effort.
+
+Note: Lifecycle categories are functional groupings, not necessarily
+sequential stages, and do not imply that tasks should be merged.
+
+
+3. CUSTOMER_INTENT: UNDERSTAND THE ACTUAL NEED
+----------------------------------------------------------------------
+
+Question: What is the customer trying to accomplish?
+
+Raw task                         Possible customer intent
+-------------------------------  -----------------------------------
+Inquire Credit Card Details      Obtain card/account information
+Inquire Account Information      Obtain account information
+Activate Credit Card             Enable card usage
+Reset PIN                        Restore card access
+Change Credit Limit              Modify available credit capacity
+
+Recorded task names describe system events. Customer intent describes
+what the member may be trying to achieve through those events.
+
+Two different task names may represent the same underlying need.
+Conversely, similar task names may represent different needs.
+
+Final benefit:
+  More meaningful target definitions and a common understanding of
+  customer needs across different product domains.
+
+Customer intent is an interpretation to validate with business
+owners, not directly observed ground truth.
+
+
+4. PROPOSED_TASK_GROUP: DEFINE WHAT THE MODEL SHOULD PREDICT
+----------------------------------------------------------------------
+
+Question: Should the original task remain a separate prediction target
+or be combined with another task?
+
+Illustrative mapping:
+
+Original task                    Proposed target group
+-------------------------------  -----------------------------------
+Inquire Credit Card Details      Account Information
+Inquire Account Information      Account Information
+Change Credit Limit              Change Credit Limit
+Activate Credit Card             Activate Card
+
+If the first two tasks genuinely represent equivalent customer needs,
+and downstream applications do not require the distinction, they
+could become one target.
+
+Example of combined binary labels at member-day level:
+
+Member    CC Details    Account Info    Combined Target
+------    ----------    ------------    ---------------
+A         1             0               1
+B         0             1               1
+C         1             1               1
+D         0             0               0
+
+The combined target is the logical OR of the original task labels.
+It is not their sum.
+
+Numerical illustration:
+
+  Task A positive member-days:       10,000
+  Task B positive member-days:       15,000
+  Overlapping positive member-days:   2,000
+  Combined positive member-days:     23,000
+
+Potential benefits:
+  - More positive training examples for a meaningful target.
+  - Potentially reduced class sparsity.
+  - Less redundant output in the Top 3-5 predictions.
+  - More consistent target definitions.
+
+However, Activate Card and Set Initial PIN should generally remain
+separate if they represent distinct actions, even though both belong
+to onboarding and may occur together.
+
+Do not combine tasks solely because they have low volumes, similar
+features, high co-occurrence or the same lifecycle category.
+
+The original and proposed lists may both contain 30 tasks. This is
+perfectly acceptable if all tasks represent distinct needs. The goal
+is not to reduce the number of targets for its own sake.
+
+Final benefit:
+  Explicit, meaningful target design rather than automatically
+  accepting the raw task taxonomy.
+
+Retain the original task mapping. Validate every proposed merge with
+business definitions and downstream requirements. Any improvement in
+predictive performance must be tested.
+
+
+5. CUSTOMER_STATE: IDENTIFY RELEVANT POPULATIONS AND FEATURES
+----------------------------------------------------------------------
+
+Question: What circumstances might exist before a task occurs?
+
+Example: Predicting card activation
+
+Customer    Current state                    Current eligibility
+--------    -------------------------------  -----------------------
+A           Newly issued, unactivated card   Likely eligible
+B           Existing activated card          Generally not for that card
+C           No credit card                   Not currently eligible
+D           Recently issued replacement card Potentially eligible
+
+Customer A could have no historical Credit Card servicing tasks but
+still be a highly relevant customer for activation prediction.
+
+This illustrates why absence of historical task activity does not
+necessarily imply absence of a future need or predictive information.
+
+Potential features:
+  - Product ownership
+  - Number of unactivated cards
+  - Activation status
+  - Recent issuance or replacement indicator
+
+Final benefit:
+  Better understanding of task-specific eligibility, cold-start
+  customers, population selection and product-state features.
+
+Distinguish current eligibility from the possibility that a customer
+becomes eligible during the prediction window. Do not turn a suggested
+customer state into a hard exclusion rule without validation.
+
+
+6. POTENTIAL_TRIGGER: UNDERSTAND WHY THE TASK MIGHT HAPPEN NOW
+----------------------------------------------------------------------
+
+Question: What recent event or approaching milestone might explain
+why the customer performs the task at a particular time?
+
+Customer state describes the circumstances. A potential trigger
+helps us understand the timing.
+
+Example: Three customers have an outstanding credit card balance.
+
+Customer A: Payment due in 20 days
+Customer B: Payment due in 7 days
+Customer C: Payment due in 1 day
+
+Customer C may be more likely to make a payment tomorrow because the
+due date is approaching. This suggests a time-sensitive feature:
+
+  DAYS_UNTIL_PAYMENT_DUE
+
+Other examples:
+
+Task                  Potential trigger       Derived feature
+--------------------  ----------------------  ------------------------
+Activate Card         Card delivery           Days since delivery
+Inquire Statement     Statement generated     Days since statement
+Reset PIN             Failed authentication   Recent failed attempts
+Dispute Transaction   Unrecognized charge     Unusual transaction flags
+Inquire Transactions  Recent purchase         Days since last transaction
+
+Final benefit:
+  Discovery of time-sensitive predictive information, particularly
+  relevant to a next-day prediction horizon.
+
+Potential triggers are hypotheses, not established causal drivers.
+A proposed trigger must be observable before the prediction cutoff
+to become a usable model feature.
+
+
+7. TASK_NATURE: GUIDE FEATURE ENGINEERING AND BEHAVIORAL ANALYSIS
+----------------------------------------------------------------------
+
+Question: What type of behavioral pattern might drive this task?
+
+A. CYCLICAL
+
+   Example: Credit Card payments and loan repayments.
+   Potential pattern: Activity associated with recurring schedules.
+   Feature strategy: Due dates, billing cycles, calendar features,
+                     historical payment intervals.
+   Analysis: Task recurrence and timing relative to scheduled dates.
+
+B. HABITUAL
+
+   Example: Transaction and balance inquiries.
+   Potential pattern: Repeated customer behavior.
+   Feature strategy: Recency, frequency, distinct active days and
+                     historical behavioral patterns.
+   Analysis: Task frequency and recurrence.
+
+C. EVENT-DRIVEN
+
+   Example: Card activation, disputes and card replacement.
+   Potential pattern: Activity following a specific event or change.
+   Feature strategy: Time since trigger, recent events and changes
+                     in product state.
+   Analysis: Lifecycle event analysis and task-to-task transitions.
+
+D. MIXED OR UNKNOWN
+
+   Example: Account information inquiries.
+   Potential pattern: Multiple drivers or insufficient information.
+   Feature strategy: Combination of relevant feature families.
+   Analysis: Explore multiple hypotheses as appropriate.
+
+Tasks may have multiple behavioral patterns. The classifications
+are not fixed rules or requirements to use separate models.
+
+Final benefit:
+  More focused feature engineering and exploratory analysis instead
+  of blindly generating large numbers of rolling-window features.
+
+
+8. POTENTIAL_FEATURES AND OPEN_QUESTIONS: CONVERT IDEAS INTO WORK
+----------------------------------------------------------------------
+
+POTENTIAL_FEATURES
+
+Question: What measurable information could help predict the task?
+
+OPEN_QUESTIONS
+
+Question: What business definitions, assumptions or data requirements
+must be validated before developing those features or targets?
+
+Example: Credit Card activation
+
+Potential feature              Open question
+-----------------------------  ---------------------------------------
+Days since issuance            Is historical issuance date available?
+Card delivery status           Is delivery information captured?
+Activation status              Can historical status be reconstructed?
+Replacement card indicator     Can new and replacement cards be split?
+Recent onboarding activity     Are prior-day tasks available at scoring?
+
+This turns conceptual product understanding into an actionable data
+source and feature development plan.
+
+Final benefit:
+  Concrete feature requirements, fewer unsupported assumptions and
+  documented knowledge that can be reused during future development.
+
+All features must be point-in-time correct. Availability, refresh
+frequency, historical coverage and actual predictive usefulness
+must be validated.
+
+
+9. COMBINED EXAMPLE ACROSS THREE PRODUCTS
+----------------------------------------------------------------------
+
+Consider onboarding or early product setup across Credit Cards,
+Debit Cards and Consumer Lending.
+
+CREDIT CARDS
+  Task:                 Activate Credit Card
+  Lifecycle stage:      Onboarding
+  Customer intent:      Enable credit card usage
+  Proposed task group:  CC Activation
+  Customer state:       Unactivated credit card
+  Potential trigger:    Card delivery
+  Task nature:          Event-driven
+  Potential features:   Days since issuance, delivery status,
+                        activation status
+  Open questions:       Are replacement cards included?
+
+DEBIT CARDS
+  Task:                 Activate Debit Card
+  Lifecycle stage:      Onboarding
+  Customer intent:      Enable debit card usage
+  Proposed task group:  DC Activation
+  Customer state:       Unactivated debit card
+  Potential trigger:    Card delivery
+  Task nature:          Event-driven
+  Potential features:   Days since issuance, delivery status,
+                        activation status
+  Open questions:       Is historical delivery information available?
+
+CONSUMER LENDING
+  Task:                 Set Up Loan Autopay
+  Lifecycle stage:      Onboarding / early setup, where applicable
+  Customer intent:      Automate loan repayment
+  Proposed task group:  Loan Autopay Setup
+  Customer state:       Loan without autopay
+  Potential trigger:    Loan origination or upcoming first payment
+  Task nature:          Event-driven / mixed
+  Potential features:   Days since origination, autopay status,
+                        days until first payment
+  Open questions:       Is historical autopay status available?
+
+COMMON FEATURE FAMILY: PRODUCT LIFECYCLE
+
+Although each product has distinct tasks, we can potentially reuse
+feature concepts such as:
+
+  - Days since product acquisition
+  - Days since product issuance or origination
+  - Product setup status
+  - Pending onboarding activities
+  - Recent lifecycle events
+  - Previous onboarding tasks
+
+We can also reuse analytical query patterns, feature engineering
+logic and lessons from previous modeling experiments, subject to
+product-specific definitions and source availability.
+
+Separate product-specific targets are retained. Loan autopay may
+also be set up later in the loan lifecycle, not just at onboarding.
+
+
+10. WHAT EACH COLUMN ULTIMATELY CONTRIBUTES
+----------------------------------------------------------------------
+
+Column                 Modeling application
+---------------------  -----------------------------------------------
+LIFECYCLE_STAGE        Common feature families and journey analysis
+CUSTOMER_INTENT        Meaningful target definitions
+PROPOSED_TASK_GROUP    Target consolidation and reduced redundancy
+CUSTOMER_STATE         Population, eligibility and state features
+POTENTIAL_TRIGGER      Time-sensitive predictive features
+TASK_NATURE            Feature strategy and analytical approach
+POTENTIAL_FEATURES     Actual feature development requirements
+OPEN_QUESTIONS         Business and data validation requirements
+
+
+11. HOW TO USE THE TEMPLATE
+----------------------------------------------------------------------
+
+1. Start with the existing task list and quantitative information:
+   task volume, unique members and population contribution.
+
+2. Add the eight columns described above, retaining one row per
+   original task and its existing quantitative information.
+
+3. Populate initial mappings and hypotheses using product knowledge.
+
+4. Validate target definitions and candidate groupings with business
+   stakeholders. Check feature availability with data owners.
+
+5. Run focused behavioral analyses where useful:
+   - Lifecycle event analysis: investigate recent product events.
+   - Recurrence analysis: investigate useful historical windows.
+   - Task transitions: investigate activities preceding future tasks.
+
+6. Translate the findings into target definitions, eligibility rules
+   and an initial feature backlog. Test the hypotheses during model
+   development using appropriate held-out data.
+
+7. Record findings and refine the Task Master during model iterations.
+   Reuse the refined template, analytical logic and feature concepts
+   when starting subsequent product domains.
+
+Do not wait until every hypothesis is validated before developing
+an initial baseline. The template should evolve alongside modeling.
+
+
+12. SHORT STAKEHOLDER EXPLANATION
+----------------------------------------------------------------------
+
+The idea behind extending the task list is that every additional
+column should contribute to an actual modeling decision.
+
+Lifecycle categorization helps us discover common feature families.
+Customer intent and proposed task grouping help us define meaningful
+targets. Customer state helps us understand the relevant population,
+while potential triggers and task nature help us identify what
+information could predict a task at a particular time.
+
+For example, onboarding exists across Credit Cards, Debit Cards and
+Consumer Lending. Although the individual tasks are different, some
+underlying feature concepts, such as days since product acquisition
+and current setup status, could be similar.
+
+By documenting this systematically during Credit Card development,
+we can potentially reuse feature concepts, analytical approaches and
+modeling learnings for subsequent products, rather than starting the
+entire discovery process from scratch.
+
+We are standardizing the way we discover targets and features, not
+requiring identical targets, features or models across products.
+
+The template is a bridge between product knowledge and machine
+learning development. Its value increases as we replace initial
+hypotheses with validated analytical findings and model learnings.
+
+======================================================================
