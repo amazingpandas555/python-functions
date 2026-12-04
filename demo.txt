@@ -1,0 +1,1309 @@
+-- =====================================================================
+-- NEXT-EVENT PREDICTION USING MACHINE LEARNING
+-- A PRACTICAL GUIDE TO TARGET DESIGN, FEATURE DISCOVERY,
+-- BEHAVIORAL ANALYSIS AND MODEL DEVELOPMENT
+-- =====================================================================
+
+-- OVERVIEW
+--
+-- Next-event prediction is a common machine learning problem
+-- involving the prediction of future user activities based on
+-- historical behavior, user characteristics and recent events.
+--
+-- Applications include recommendation systems, predictive analytics,
+-- personalization and digital platform optimization.
+--
+-- When multiple activities can occur within the same prediction
+-- window, the problem can be formulated as multilabel classification
+-- or personalized event ranking.
+--
+-- This guide covers:
+--
+-- 1. Event understanding and categorization
+-- 2. Target definition
+-- 3. Feature discovery
+-- 4. Exploratory behavioral analysis
+-- 5. Model development
+-- 6. Estimated implementation timeline
+--
+-- All examples, table names and dates are illustrative.
+
+
+-- =====================================================================
+-- SECTION 1: UNDERSTANDING THE EVENT LIST
+-- =====================================================================
+
+-- Before developing a machine learning model, understand the
+-- individual events available in the historical dataset.
+--
+-- Create an Event Master sheet with one row per original event.
+--
+-- Recommended initial columns:
+--
+-- EVENT_NAME
+-- TOTAL_EVENT_COUNT
+-- UNIQUE_USERS
+-- AVG_EVENTS_PER_USER
+--
+-- Optional columns, if user segmentation is available:
+--
+-- SEGMENT_A_EVENT_COUNT
+-- SEGMENT_B_EVENT_COUNT
+-- SEGMENT_A_CONTRIBUTION_PCT
+-- SEGMENT_B_CONTRIBUTION_PCT
+--
+-- Ensure that counts and percentages use consistent observation
+-- periods, event definitions and population denominators.
+--
+-- Add the following eight columns to the existing event list.
+
+
+-- =====================================================================
+-- 1. LIFECYCLE_STAGE
+-- =====================================================================
+
+-- Categorize events according to the user lifecycle or functional
+-- area to which they belong.
+--
+-- Suggested categories for a generic digital platform:
+--
+-- A. ACQUISITION
+--    Registration, application, subscription.
+--
+-- B. ONBOARDING & SETUP
+--    Profile setup, verification, initial configuration.
+--
+-- C. REGULAR USAGE
+--    Routine platform interactions and feature usage.
+--
+-- D. BILLING & PAYMENTS
+--    Subscription payments, invoice inquiries, renewals.
+--
+-- E. ACCOUNT MANAGEMENT
+--    Profile changes, settings updates, account inquiries.
+--
+-- F. BENEFITS & ENGAGEMENT
+--    Rewards, promotions, feature discovery.
+--
+-- G. SUPPORT & EXCEPTIONS
+--    Error resolution, support requests, access issues.
+--
+-- H. CLOSURE & RETENTION
+--    Account cancellation, subscription termination,
+--    reactivation.
+--
+-- These are conceptual categories, not necessarily sequential
+-- lifecycle stages.
+--
+-- Different events within a category may require different
+-- prediction targets.
+
+
+-- =====================================================================
+-- 2. USER_INTENT
+-- =====================================================================
+
+-- What is the user trying to accomplish through the event?
+--
+-- Examples:
+--
+-- Complete Registration -> Create an account
+-- Configure Profile     -> Personalize the account
+-- View Invoice          -> Understand billing information
+-- Reset Password        -> Restore account access
+-- Update Settings       -> Modify account preferences
+--
+-- Understand the underlying meaning of each recorded event.
+--
+-- Different event names may occasionally represent the same
+-- underlying activity or intent.
+
+
+-- =====================================================================
+-- 3. PROPOSED_TARGET_GROUP
+-- =====================================================================
+
+-- Determine whether an event should remain an independent
+-- prediction target or be combined with another event.
+--
+-- Default approach:
+-- Retain the original event until consolidation is justified.
+--
+-- Illustrative example:
+--
+-- View Profile Information -> Profile Information
+-- View Account Details     -> Profile Information
+--
+-- These events may be combined if their definitions are
+-- sufficiently equivalent and the distinction is unnecessary.
+--
+-- Do not combine events simply because:
+--
+--   - They have low volumes.
+--   - They belong to the same lifecycle stage.
+--   - They frequently occur together.
+--   - They share similar predictive features.
+--
+-- Related events can still represent distinct prediction targets.
+--
+-- If events are combined, retain the mapping from original
+-- event names to the consolidated target.
+--
+-- For binary daily labels, use the logical OR of the original
+-- event labels rather than summing them.
+
+
+-- =====================================================================
+-- 4. USER_STATE
+-- =====================================================================
+
+-- Describe the circumstances that may exist before the event.
+--
+-- Examples:
+--
+-- Configure Profile -> Recently registered user
+-- View Invoice      -> User with an active subscription
+-- Reset Password    -> User experiencing access issues
+-- Cancel Account    -> Existing account holder
+--
+-- User state helps identify relevant predictive information.
+--
+-- The state must be observable before the prediction cutoff
+-- if it is eventually used as a model feature.
+
+
+-- =====================================================================
+-- 5. POTENTIAL_TRIGGER
+-- =====================================================================
+
+-- Identify events or changes that might initiate an activity.
+--
+-- Examples:
+--
+-- Configure Profile -> Recent registration
+-- View Invoice      -> New invoice generated
+-- Make Payment      -> Approaching payment deadline
+-- Reset Password    -> Failed login attempt
+-- Contact Support   -> Recent application error
+--
+-- These are hypotheses, not established causal relationships.
+
+
+-- =====================================================================
+-- 6. EVENT_NATURE
+-- =====================================================================
+
+-- Classify events according to their potential behavioral patterns.
+--
+-- A. CYCLICAL
+--
+-- Events associated with recurring schedules.
+-- Examples: Monthly payments, subscription renewals.
+--
+-- B. EVENT_DRIVEN
+--
+-- Events associated with a particular trigger or state change.
+-- Examples: Initial setup, password reset.
+--
+-- C. HABITUAL
+--
+-- Events potentially driven by recurring user behavior.
+-- Examples: Viewing dashboards, browsing activity.
+--
+-- D. MIXED
+--
+-- Events with multiple possible drivers.
+-- Examples: Account information inquiries.
+--
+-- E. UNKNOWN
+--
+-- Insufficient information to establish a behavioral pattern.
+--
+-- Multiple classifications are permitted.
+
+
+-- =====================================================================
+-- 7. POTENTIAL_FEATURES
+-- =====================================================================
+
+-- Identify information that may help predict each event.
+--
+-- Example 1: Initial Setup
+--
+--   Days since registration
+--   Account setup status
+--   Previous onboarding activities
+--   Verification status
+--
+-- Example 2: Make Payment
+--
+--   Days until payment deadline
+--   Outstanding amount
+--   Historical payment frequency
+--   Days since previous payment
+--
+-- Example 3: View Dashboard
+--
+--   Days since previous visit
+--   Number of visits in the last 7 days
+--   Number of visits in the last 30 days
+--   Recent platform activity
+--
+-- Example 4: Reset Password
+--
+--   Recent failed login attempts
+--   Previous access-related events
+--   Days since last successful login
+--
+-- Begin with meaningful feature concepts.
+--
+-- Exact lookback windows and transformations should be informed
+-- by exploratory analysis and model validation.
+
+
+-- =====================================================================
+-- 8. OPEN_QUESTIONS
+-- =====================================================================
+
+-- Record unresolved questions about individual events.
+--
+-- Examples:
+--
+-- Is this event user-initiated or system-generated?
+--
+-- Does the event represent a completed activity or an attempt?
+--
+-- Are multiple event names representing the same activity?
+--
+-- Can the event occur through different interfaces?
+--
+-- Is the proposed trigger available in historical data?
+--
+-- Are historical snapshots available?
+--
+-- How frequently is the underlying data refreshed?
+--
+-- Can the feature be reproduced during future inference?
+
+
+-- =====================================================================
+-- SECTION 2: FINAL EVENT MASTER STRUCTURE
+-- =====================================================================
+
+-- EXISTING QUANTITATIVE INFORMATION
+--
+-- EVENT_NAME
+-- TOTAL_EVENT_COUNT
+-- UNIQUE_USERS
+-- AVG_EVENTS_PER_USER
+--
+-- Optional segment contribution metrics.
+--
+--
+-- ADDITIONAL EVENT UNDERSTANDING
+--
+-- LIFECYCLE_STAGE
+-- USER_INTENT
+-- PROPOSED_TARGET_GROUP
+--
+--
+-- FEATURE DISCOVERY
+--
+-- USER_STATE
+-- POTENTIAL_TRIGGER
+-- EVENT_NATURE
+-- POTENTIAL_FEATURES
+--
+--
+-- VALIDATION
+--
+-- OPEN_QUESTIONS
+--
+--
+-- Maintain one row per original event.
+--
+-- Update the sheet iteratively as additional information
+-- becomes available.
+
+
+-- =====================================================================
+-- SECTION 3: EXPLORATORY BEHAVIORAL ANALYSIS
+-- =====================================================================
+
+-- Three fundamental analyses can provide a useful starting
+-- point for feature discovery.
+--
+-- ANALYSIS 1: Initial event and subsequent activities
+-- ANALYSIS 2: Event recurrence
+-- ANALYSIS 3: Next-day event transitions
+--
+-- These analyses answer:
+--
+-- What activities occur after a major lifecycle event?
+-- How frequently do users repeat activities?
+-- Which activities tend to precede other activities?
+--
+-- No permanent tables are required for the following queries.
+--
+-- SQL dialect: Snowflake SQL
+--
+-- Illustrative source table:
+--
+-- EVENT_LOG
+--   USER_ID
+--   EVENT_DATE
+--   EVENT_NAME
+--
+-- Example source history:
+--
+-- January 2024 to December 2025
+--
+-- Example analysis period:
+--
+-- January 2025 to December 2025
+--
+-- Earlier history provides historical context.
+--
+-- Deduplicate at USER_ID + EVENT_DATE + EVENT_NAME when
+-- the prediction target is binary daily event occurrence.
+--
+-- Adapt the table names, dates and event definitions
+-- according to the available dataset.
+--
+-- Standardize event dates to the appropriate time zone
+-- before converting timestamps to calendar dates.
+
+
+-- =====================================================================
+-- ANALYSIS 1: INITIAL EVENT AND SUBSEQUENT ACTIVITIES
+-- =====================================================================
+
+-- QUESTION:
+--
+-- Which activities tend to occur shortly after a major
+-- lifecycle event, such as registration?
+--
+-- PURPOSE:
+--
+-- Identify lifecycle-related activities and potentially useful
+-- features describing the time since a major event.
+
+
+WITH EVENTS AS (
+
+    SELECT DISTINCT
+        USER_ID,
+        EVENT_DATE::DATE AS EVENT_DT,
+        EVENT_NAME
+
+    FROM EVENT_LOG
+
+    WHERE EVENT_DATE >= '2024-01-01'
+      AND EVENT_DATE <  '2026-01-01'
+      AND USER_ID IS NOT NULL
+      AND EVENT_NAME IS NOT NULL
+
+),
+
+INITIAL_EVENTS AS (
+
+    SELECT DISTINCT
+        USER_ID,
+        EVENT_DT AS INITIAL_DT
+
+    FROM EVENTS
+
+    WHERE EVENT_NAME = 'Complete Registration'
+
+),
+
+EVENT_OUTCOMES AS (
+
+    SELECT *
+
+    FROM EVENTS
+
+    WHERE EVENT_DT >= '2025-01-01'
+      AND EVENT_NAME <> 'Complete Registration'
+
+),
+
+MATCHED_EVENTS AS (
+
+    SELECT
+        E.USER_ID,
+        E.EVENT_DT,
+        E.EVENT_NAME,
+        I.INITIAL_DT,
+
+        DATEDIFF(
+            DAY,
+            I.INITIAL_DT,
+            E.EVENT_DT
+        ) AS DAYS_SINCE_INITIAL_EVENT
+
+    FROM EVENT_OUTCOMES E
+
+    ASOF JOIN INITIAL_EVENTS I
+
+        MATCH_CONDITION(
+            E.EVENT_DT >= I.INITIAL_DT
+        )
+
+        ON E.USER_ID = I.USER_ID
+
+)
+
+SELECT
+    EVENT_NAME,
+
+    COUNT(*) AS TOTAL_EVENT_USER_DAYS,
+
+    ROUND(
+        100.0 * SUM(
+            IFF(DAYS_SINCE_INITIAL_EVENT = 0, 1, 0)
+        ) / NULLIF(COUNT(*), 0), 2
+    ) AS SAME_DAY_PCT,
+
+    ROUND(
+        100.0 * SUM(
+            IFF(
+                DAYS_SINCE_INITIAL_EVENT BETWEEN 1 AND 7,
+                1, 0
+            )
+        ) / NULLIF(COUNT(*), 0), 2
+    ) AS AFTER_1_7D_PCT,
+
+    ROUND(
+        100.0 * SUM(
+            IFF(
+                DAYS_SINCE_INITIAL_EVENT BETWEEN 8 AND 30,
+                1, 0
+            )
+        ) / NULLIF(COUNT(*), 0), 2
+    ) AS AFTER_8_30D_PCT,
+
+    ROUND(
+        100.0 * SUM(
+            IFF(
+                DAYS_SINCE_INITIAL_EVENT > 30
+                OR DAYS_SINCE_INITIAL_EVENT IS NULL,
+                1, 0
+            )
+        ) / NULLIF(COUNT(*), 0), 2
+    ) AS NO_RECENT_INITIAL_EVENT_PCT
+
+FROM MATCHED_EVENTS
+
+GROUP BY EVENT_NAME
+
+ORDER BY AFTER_1_7D_PCT DESC;
+
+
+-- =====================================================================
+-- INTERPRETATION OF ANALYSIS 1
+-- =====================================================================
+
+-- Illustrative results:
+--
+-- EVENT               SAME DAY    1-7D    8-30D    OTHER
+--
+-- Configure Profile       10%      55%      20%      15%
+-- Update Settings          5%      25%      20%      50%
+-- View Dashboard           2%       8%      10%      80%
+--
+-- Interpretation:
+--
+-- 55% of observed profile configuration user-days occurred
+-- between one and seven days after registration.
+--
+-- Profile configuration may therefore be associated with
+-- early lifecycle behavior.
+--
+-- Potential features:
+--
+-- DAYS_SINCE_REGISTRATION
+-- REGISTERED_LAST_7D
+-- REGISTERED_LAST_30D
+-- PROFILE_COMPLETION_STATUS
+--
+-- Update the following Event Master columns:
+--
+-- LIFECYCLE_STAGE
+-- USER_STATE
+-- POTENTIAL_TRIGGER
+-- POTENTIAL_FEATURES
+--
+-- IMPORTANT:
+--
+-- This analysis estimates:
+--
+-- P(Recent registration | Event occurred)
+--
+-- It does not estimate:
+--
+-- P(Event occurs | Recent registration)
+--
+-- A high percentage does not automatically establish
+-- predictive usefulness.
+--
+-- Events occurring on the same date cannot be chronologically
+-- ordered without additional timestamp information.
+--
+-- Absence of a recorded initial event does not necessarily
+-- imply that the initial event never occurred.
+
+
+-- =====================================================================
+-- ANALYSIS 2: EVENT RECURRENCE
+-- =====================================================================
+
+-- QUESTION:
+--
+-- How soon do users repeat the same activity?
+--
+-- PURPOSE:
+--
+-- Identify behavioral patterns and reasonable historical
+-- lookback windows for feature engineering.
+
+
+WITH EVENTS AS (
+
+    SELECT DISTINCT
+        USER_ID,
+        EVENT_DATE::DATE AS EVENT_DT,
+        EVENT_NAME
+
+    FROM EVENT_LOG
+
+    WHERE EVENT_DATE >= '2024-01-01'
+      AND EVENT_DATE <  '2026-01-01'
+      AND USER_ID IS NOT NULL
+      AND EVENT_NAME IS NOT NULL
+
+),
+
+PREVIOUS_EVENT AS (
+
+    SELECT
+        USER_ID,
+        EVENT_NAME,
+        EVENT_DT,
+
+        LAG(EVENT_DT) OVER (
+
+            PARTITION BY USER_ID, EVENT_NAME
+
+            ORDER BY EVENT_DT
+
+        ) AS PREVIOUS_EVENT_DT
+
+    FROM EVENTS
+
+),
+
+REPEAT_GAPS AS (
+
+    SELECT
+        USER_ID,
+        EVENT_NAME,
+
+        DATEDIFF(
+            DAY,
+            PREVIOUS_EVENT_DT,
+            EVENT_DT
+        ) AS GAP_DAYS
+
+    FROM PREVIOUS_EVENT
+
+    WHERE PREVIOUS_EVENT_DT IS NOT NULL
+      AND EVENT_DT >= '2025-01-01'
+
+)
+
+SELECT
+    EVENT_NAME,
+
+    COUNT(*) AS REPEAT_COUNT,
+
+    COUNT(DISTINCT USER_ID)
+        AS REPEAT_USERS,
+
+    ROUND(
+        AVG(GAP_DAYS), 1
+    ) AS AVG_GAP_DAYS,
+
+    MEDIAN(GAP_DAYS)
+        AS MEDIAN_GAP_DAYS,
+
+    ROUND(
+        100.0 * SUM(
+            IFF(GAP_DAYS <= 1, 1, 0)
+        ) / NULLIF(COUNT(*), 0), 2
+    ) AS REPEAT_WITHIN_1D_PCT,
+
+    ROUND(
+        100.0 * SUM(
+            IFF(GAP_DAYS <= 7, 1, 0)
+        ) / NULLIF(COUNT(*), 0), 2
+    ) AS REPEAT_WITHIN_7D_PCT,
+
+    ROUND(
+        100.0 * SUM(
+            IFF(GAP_DAYS <= 30, 1, 0)
+        ) / NULLIF(COUNT(*), 0), 2
+    ) AS REPEAT_WITHIN_30D_PCT
+
+FROM REPEAT_GAPS
+
+GROUP BY EVENT_NAME
+
+ORDER BY REPEAT_COUNT DESC;
+
+
+-- =====================================================================
+-- INTERPRETATION OF ANALYSIS 2
+-- =====================================================================
+
+-- Illustrative results:
+--
+-- EVENT               MEDIAN GAP    WITHIN 7D    WITHIN 30D
+--
+-- View Dashboard         3 days         70%          95%
+-- Make Payment          28 days          8%          80%
+-- Reset Password        90 days          5%          20%
+--
+-- Interpretation:
+--
+-- View Dashboard:
+-- Potentially habitual behavior with short repeat intervals.
+--
+-- Make Payment:
+-- Potentially associated with recurring monthly cycles.
+--
+-- Reset Password:
+-- Potentially more dependent on specific triggers than
+-- frequent historical repetition.
+--
+-- Potential features:
+--
+-- DAYS_SINCE_LAST_EVENT
+-- EVENT_COUNT_LAST_7D
+-- EVENT_COUNT_LAST_30D
+-- EVENT_COUNT_LAST_90D
+-- HISTORICAL_AVG_EVENT_GAP
+--
+-- Update the following Event Master columns:
+--
+-- EVENT_NATURE
+-- POTENTIAL_FEATURES
+--
+-- IMPORTANT:
+--
+-- The percentages describe observed repeat intervals.
+--
+-- They do not represent the probability that an arbitrary
+-- user will repeat an event within a particular period.
+--
+-- Users who never repeat an event are not included.
+--
+-- Repeated observations near the end of the dataset may
+-- also be affected by incomplete follow-up.
+--
+-- Use the results to shortlist candidate feature windows,
+-- not to automatically finalize them.
+
+
+-- =====================================================================
+-- ANALYSIS 3: NEXT-DAY EVENT TRANSITIONS
+-- =====================================================================
+
+-- QUESTION:
+--
+-- If a user performs Event A today, which events tend
+-- to occur tomorrow?
+--
+-- PURPOSE:
+--
+-- Identify potentially useful historical event features
+-- and sequential behavioral patterns.
+--
+-- A one-day window is used for illustration.
+--
+-- The same methodology can be extended to other prediction
+-- horizons where appropriate.
+--
+-- Include transitions from an event to itself.
+
+
+WITH EVENTS AS (
+
+    SELECT DISTINCT
+        USER_ID,
+        EVENT_DATE::DATE AS EVENT_DT,
+        EVENT_NAME
+
+    FROM EVENT_LOG
+
+    WHERE EVENT_DATE >= '2025-01-01'
+      AND EVENT_DATE <  '2026-01-01'
+      AND USER_ID IS NOT NULL
+      AND EVENT_NAME IS NOT NULL
+
+),
+
+ANCHORS AS (
+
+    SELECT *
+
+    FROM EVENTS
+
+    WHERE EVENT_DT < '2025-12-31'
+
+),
+
+ANCHOR_COUNTS AS (
+
+    SELECT
+        EVENT_NAME,
+        COUNT(*) AS EVENT_A_COUNT
+
+    FROM ANCHORS
+
+    GROUP BY EVENT_NAME
+
+),
+
+TRANSITIONS AS (
+
+    SELECT
+        A.EVENT_NAME AS EVENT_A,
+        B.EVENT_NAME AS EVENT_B,
+
+        COUNT(*) AS TRANSITION_COUNT
+
+    FROM ANCHORS A
+
+    INNER JOIN EVENTS B
+
+        ON A.USER_ID = B.USER_ID
+
+       AND B.EVENT_DT = DATEADD(
+           DAY, 1, A.EVENT_DT
+       )
+
+    GROUP BY
+        A.EVENT_NAME,
+        B.EVENT_NAME
+
+)
+
+SELECT
+    T.EVENT_A,
+    T.EVENT_B,
+    C.EVENT_A_COUNT,
+    T.TRANSITION_COUNT,
+
+    ROUND(
+        100.0 * T.TRANSITION_COUNT
+        / NULLIF(C.EVENT_A_COUNT, 0), 2
+    ) AS NEXT_DAY_TRANSITION_PCT
+
+FROM TRANSITIONS T
+
+INNER JOIN ANCHOR_COUNTS C
+
+    ON T.EVENT_A = C.EVENT_NAME
+
+ORDER BY
+    T.EVENT_A,
+    NEXT_DAY_TRANSITION_PCT DESC;
+
+
+-- =====================================================================
+-- INTERPRETATION OF ANALYSIS 3
+-- =====================================================================
+
+-- Illustrative results:
+--
+-- EVENT A               EVENT B               NEXT DAY %
+--
+-- Registration          Configure Profile         15%
+-- View Invoice          Make Payment               8%
+-- View Dashboard        View Dashboard             6%
+-- Update Settings       View Account Details       3%
+--
+-- Interpretation:
+--
+-- Among user-days with a registration event, 15% were
+-- followed by profile configuration the next day.
+--
+-- Potential features for profile configuration:
+--
+-- REGISTRATION_PREVIOUS_DAY
+-- DAYS_SINCE_REGISTRATION
+--
+-- Potential features for payment:
+--
+-- VIEWED_INVOICE_PREVIOUS_DAY
+-- DAYS_SINCE_INVOICE_VIEW
+--
+-- Potential features for dashboard activity:
+--
+-- VIEWED_DASHBOARD_PREVIOUS_DAY
+-- DAYS_SINCE_LAST_DASHBOARD_VIEW
+--
+-- Update the following Event Master columns:
+--
+-- POTENTIAL_TRIGGER
+-- POTENTIAL_FEATURES
+--
+-- IMPORTANT:
+--
+-- High transition probabilities may simply reflect
+-- frequently occurring destination events.
+--
+-- For example:
+--
+-- A transition probability of 2% may be informative if
+-- the destination event normally occurs with a probability
+-- of 0.01%.
+--
+-- Conversely, a transition probability of 20% may provide
+-- little incremental information if the destination event
+-- normally occurs with a probability of 25%.
+--
+-- Compare transition probabilities against appropriate
+-- population baselines during subsequent analysis.
+--
+-- Consider both support counts and percentages.
+--
+-- Multiple destination events may occur on the following
+-- day, so percentages need not sum to 100%.
+--
+-- The query returns observed transitions only.
+-- Event pairs with zero transitions are omitted.
+--
+-- These relationships do not establish causality or
+-- guarantee incremental model performance.
+
+
+-- =====================================================================
+-- SECTION 4: TARGET DESIGN PRINCIPLES
+-- =====================================================================
+
+-- 1. Define the outcome precisely.
+--
+--    Determine whether the prediction concerns completed
+--    events, attempted activities, or other observable outcomes.
+--
+-- 2. Choose an appropriate prediction horizon.
+--
+--    Examples include the next day, next week or next month.
+--
+-- 3. Determine the appropriate target granularity.
+--
+--    Retain meaningful individual events unless consolidation
+--    is justified by their underlying definitions.
+--
+-- 4. Account for simultaneous events.
+--
+--    If multiple activities can occur within the same prediction
+--    window, conventional mutually exclusive multiclass
+--    classification may be inappropriate.
+--
+-- 5. Distinguish eligibility from observed inactivity.
+--
+--    A user who has not performed an event historically may
+--    still perform it in the future.
+--
+-- 6. Avoid future-dependent target population definitions.
+--
+--    Eligibility and historical behavior must be established
+--    using information available before the prediction cutoff.
+
+
+-- =====================================================================
+-- SECTION 5: FEATURE ENGINEERING PRINCIPLES
+-- =====================================================================
+
+-- Start with meaningful feature families rather than generating
+-- large numbers of arbitrary transformations.
+--
+-- A. USER CHARACTERISTICS
+--
+--    Account tenure
+--    Historical attributes
+--    Relevant account characteristics
+--
+-- B. RECENCY FEATURES
+--
+--    Days since previous activity
+--    Days since specific event
+--    Days since last platform interaction
+--
+-- C. FREQUENCY FEATURES
+--
+--    Event count over the previous 1/3/7/14/30/90 days
+--    Distinct active days
+--    Number of distinct activities
+--
+-- D. LIFECYCLE FEATURES
+--
+--    Days since registration
+--    Current account state
+--    Setup completion status
+--    Recent account changes
+--
+-- E. SEQUENTIAL FEATURES
+--
+--    Previous event type
+--    Recent event sequences
+--    Previous-day event indicators
+--
+-- F. CYCLICAL FEATURES
+--
+--    Day of week
+--    Day of month
+--    Days until scheduled event
+--    Days since previous scheduled event
+--
+-- G. BEHAVIORAL CHANGE FEATURES
+--
+--    Recent activity relative to historical activity
+--    Changes in engagement frequency
+--    Changes in user behavior
+--
+-- Feature availability, historical coverage and refresh
+-- frequency must be verified before implementation.
+--
+-- All features must be point-in-time correct.
+--
+-- Example:
+--
+-- Prediction cutoff: End of Day T
+-- Prediction target: Day T+1
+--
+-- Features can use information from Day T and earlier,
+-- provided those data are available at the prediction cutoff.
+--
+-- Information from Day T+1 must not enter the features.
+
+
+-- =====================================================================
+-- SECTION 6: QUESTIONS BEFORE MODEL DEVELOPMENT
+-- =====================================================================
+
+-- TARGET DEFINITION
+--
+-- 1. What does each recorded event represent?
+--
+-- 2. Are events user-generated or system-generated?
+--
+-- 3. Are there duplicate or semantically equivalent events?
+--
+-- 4. Should predictions use individual events or broader
+--    event categories?
+--
+-- 5. What prediction horizon is appropriate?
+--
+-- 6. Can multiple events occur within the prediction window?
+--
+--
+-- DATA AND FEATURE AVAILABILITY
+--
+-- 7. Which historical user attributes are available?
+--
+-- 8. Are historical account-state snapshots available?
+--
+-- 9. How frequently are the data sources refreshed?
+--
+-- 10. Are historical event sequences available?
+--
+-- 11. What information is available for previously
+--     inactive or newly registered users?
+--
+-- 12. Can features be consistently reproduced during inference?
+--
+--
+-- MODEL EVALUATION
+--
+-- 13. Are event probabilities, rankings or both required?
+--
+-- 14. Which evaluation metrics are appropriate?
+--
+-- 15. Are certain events or user segments more difficult
+--     to predict than others?
+--
+-- 16. How will generalization be evaluated on future periods?
+
+
+-- =====================================================================
+-- SECTION 7: MODEL DEVELOPMENT WORKFLOW
+-- =====================================================================
+
+-- STEP 1: TARGET FINALIZATION
+--
+-- Understand individual events, identify equivalent events
+-- and finalize the initial target list.
+--
+-- STEP 2: INITIAL FEATURE DEVELOPMENT
+--
+-- Identify meaningful feature groups and construct an
+-- initial point-in-time feature dataset.
+--
+-- STEP 3: DATA VALIDATION
+--
+-- Validate dataset grain, missing values, target prevalence,
+-- historical coverage and temporal consistency.
+--
+-- STEP 4: MODELING FRAMEWORK
+--
+-- Define sampling, training and validation strategies.
+--
+-- Evaluate candidate approaches appropriate for the target
+-- structure, such as:
+--
+--   Binary classification
+--   Multilabel classification
+--   Learning to rank
+--   Sequential prediction
+--   Recommendation methods
+--
+-- Avoid selecting an unnecessarily complex architecture
+-- before establishing simpler benchmarks.
+--
+-- STEP 5: INITIAL BASELINE
+--
+-- Develop a simple and reproducible baseline.
+--
+-- Potential benchmarks:
+--
+--   Historical event popularity
+--   User-specific event frequency
+--   Recency-based ranking
+--   Initial supervised model
+--
+-- STEP 6: PRELIMINARY EVALUATION
+--
+-- Evaluate initial results and identify weaknesses.
+--
+-- Candidate metrics:
+--
+--   Precision
+--   Recall
+--   PR-AUC
+--   Precision@K
+--   Recall@K
+--   Hit Rate@K
+--   Probability calibration
+--
+-- Metric selection depends on the prediction formulation.
+--
+-- STEP 7: ITERATIVE DEVELOPMENT
+--
+-- Use initial model results to guide:
+--
+--   Additional feature engineering
+--   Feature selection
+--   Sampling experiments
+--   Model comparisons
+--   Error analysis
+--   Hyperparameter optimization
+--
+-- STEP 8: FINAL VALIDATION
+--
+-- Evaluate performance on representative unseen data.
+--
+-- Include temporal validation and relevant user segments.
+--
+-- STEP 9: DEPLOYMENT
+--
+-- Develop reproducible feature generation, inference,
+-- monitoring and documentation workflows.
+
+
+-- =====================================================================
+-- SECTION 8: ESTIMATED MODEL DEVELOPMENT TIMELINE
+-- =====================================================================
+
+-- ASSUMPTIONS
+--
+-- Most foundational data preparation is complete.
+--
+-- Feature engineering and model development are iterative.
+--
+-- An initial functional model is prioritized before extensive
+-- optimization.
+--
+-- The estimates assume standard development resources.
+--
+-- Manual coding, debugging, computational limitations,
+-- data access and limited tooling may increase development time.
+--
+-- Activities may overlap where appropriate.
+--
+--
+-- ACTIVITY                                      ESTIMATED PERIOD
+-- ---------------------------------------------------------------
+--
+-- Event understanding and target definition     Week 1
+--
+-- Feature identification and initial
+-- dataset preparation                           Week 1
+--
+-- Data validation, sampling and
+-- train/validation/test design                  Weeks 1-2
+--
+-- Modeling methodology and
+-- evaluation framework                          Week 2
+--
+-- Initial baseline model development            Weeks 2-3
+--
+-- Preliminary model evaluation                 Week 3
+--
+-- Iterative feature engineering
+-- and model experimentation                     Weeks 4-5
+--
+-- Feature selection and model optimization       Week 6
+--
+-- Final model validation and
+-- explainability                                Week 7
+--
+-- Documentation and deployment
+-- pipeline development                          Week 8
+--
+-- End-to-end testing and
+-- deployment readiness                          Week 9
+--
+-- ---------------------------------------------------------------
+--
+--
+-- KEY MILESTONES
+--
+-- MILESTONE 1: INITIAL FUNCTIONAL MODEL
+--
+-- Estimated completion: Week 3
+--
+-- Deliverables:
+--
+--   Initial feature dataset
+--   Reproducible modeling framework
+--   Working baseline model
+--   Preliminary evaluation results
+--
+-- Objective:
+--
+-- Establish technical feasibility and identify opportunities
+-- for further improvement.
+--
+--
+-- MILESTONE 2: REFINED AND VALIDATED MODEL
+--
+-- Estimated completion: Week 7
+--
+-- Deliverables:
+--
+--   Improved feature set
+--   Model comparison results
+--   Selected model
+--   Temporal validation
+--   Segment-level evaluation
+--   Model explainability
+--
+--
+-- MILESTONE 3: DEPLOYMENT READINESS
+--
+-- Estimated completion: Week 9
+--
+-- Deliverables:
+--
+--   Automated feature generation
+--   Reproducible inference pipeline
+--   Data quality checks
+--   Technical documentation
+--   End-to-end testing
+--
+--
+-- These estimates are illustrative planning guidelines,
+-- not universal development benchmarks.
+--
+-- A simple baseline may be achievable sooner when the
+-- targets, features and infrastructure are already established.
+
+
+-- =====================================================================
+-- SECTION 9: PRACTICAL DEVELOPMENT CONSIDERATIONS
+-- =====================================================================
+
+-- 1. Prioritize an initial working model.
+--
+--    Do not delay the first experiment until every possible
+--    feature has been developed.
+--
+-- 2. Treat feature engineering as an iterative process.
+--
+--    Initial modeling results can reveal missing information,
+--    redundant features and weaknesses in the target design.
+--
+-- 3. Keep exploratory analysis decision-oriented.
+--
+--    Perform analyses that contribute to target definition,
+--    feature discovery or model evaluation.
+--
+-- 4. Distinguish hypotheses from established findings.
+--
+--    Behavioral associations suggest potentially useful
+--    features but do not guarantee predictive performance.
+--
+-- 5. Maintain reproducibility.
+--
+--    Document event definitions, feature windows, data cutoffs,
+--    sampling rules and evaluation methodology.
+--
+-- 6. Prevent temporal leakage.
+--
+--    Ensure that all historical features were available at
+--    the time the prediction would have been generated.
+--
+-- 7. Validate before scaling.
+--
+--    Pilot SQL queries on representative subsets before
+--    processing the complete historical dataset.
+--
+--    Preserve the necessary historical lookback and future
+--    observation windows when constructing such subsets.
+--
+-- 8. Evaluate model improvements objectively.
+--
+--    Compare models using consistent validation datasets
+--    and evaluation metrics.
+--
+-- 9. Separate initial feasibility from deployment readiness.
+--
+--    A working baseline does not necessarily imply that
+--    the model is sufficiently validated for production use.
+
+
+-- =====================================================================
+-- SUMMARY
+-- =====================================================================
+
+-- A practical next-event prediction workflow should answer:
+--
+-- WHAT is the event being predicted?
+--
+-- WHY might the event occur?
+--
+-- WHICH historical information could help predict it?
+--
+-- HOW should predictive performance be evaluated?
+--
+-- CAN the prediction process be reproduced reliably?
+--
+-- Begin with clear targets, meaningful features and a simple
+-- baseline. Improve the system through controlled experiments
+-- rather than unnecessary complexity.
+--
+-- =====================================================================
