@@ -1,0 +1,707 @@
+CDA MODEL DEVELOPMENT: A REUSABLE TASK UNDERSTANDING FRAMEWORK
+======================================================================
+Proposed methodology | Credit Cards as the first implementation
+
+1. WHERE SHOULD WE START?
+----------------------------------------------------------------------
+Every new product model starts with two fundamental questions:
+
+  1. What should we predict? (Target design)
+  2. What information could help us predict it? (Feature design)
+
+Before selecting an algorithm or generating hundreds of features, it
+helps to understand the product, the tasks customers perform, the
+intent behind those tasks and the circumstances in which they occur.
+
+For Credit Cards, the current objective is to rank upcoming completed
+customer tasks for the next day. The predictions may support call
+routing, call deflection and member experience. The model predicts
+observable task completions, not latent needs, call intent or causal
+call avoidance directly. The downstream applications may require
+additional signals and their own decision rules.
+
+The proposal is to establish a common way of thinking across products,
+not a mandatory set of identical targets, features or algorithms.
+
+2. THE PROPOSED FRAMEWORK
+----------------------------------------------------------------------
+                 PRODUCT & TASK UNDERSTANDING
+                             |
+                 +-----------+-----------+
+                 |                       |
+           TARGET DESIGN          FEATURE DISCOVERY
+          What to predict?       What could predict it?
+                 |                       |
+                 +-----------+-----------+
+                             |
+                   BEHAVIORAL VALIDATION
+                             |
+                   INITIAL MODEL DEVELOPMENT
+                             |
+                   LEARN, REFINE AND REUSE
+
+These activities can overlap and inform each other. The framework
+should support an early baseline, not delay it until every question
+has been answered.
+
+3. TASK UNDERSTANDING
+----------------------------------------------------------------------
+Start by classifying tasks into common lifecycle/functional categories.
+These categories organize the work and suggest reusable feature families.
+They are not necessarily chronological states: billing, usage, servicing
+and exceptions can recur at any time, and a member may have multiple cards.
+
+Category                   Credit Card         Debit Card          Consumer Lending
+--------------------------------------------------------------------------------------
+Acquisition                Open account        Request card*       Apply for loan
+Onboarding & Activation    Activate card       Initial PIN         Loan setup
+Transactions & Usage       Transaction inquiry Transaction inquiry Access loan funds
+Billing & Payments         Pay balance         Where applicable    Loan repayment
+Account & Card Management  Change limit        Change PIN          Loan details
+Rewards & Benefits         Rewards inquiry     Card benefits       Refinance offers*
+Security & Exceptions      Dispute transaction Lost card report    Payment assistance
+Closure & Retention        Close account       Cancel card         Close loan
+
+* Mapping depends on actual product and task definitions. All examples
+are illustrative, not approved cross-product taxonomies.
+
+For each task, identify CUSTOMER_INTENT: what the customer is trying to
+achieve. For example, Activate Card = enable card usage; Inquire
+Statement = understand the bill; Reset PIN = restore card access.
+Customer intent is an interpretation to be confirmed with task owners.
+
+4. TARGET DESIGN: WHAT SHOULD WE PREDICT?
+----------------------------------------------------------------------
+A raw task name is not necessarily a unique customer need. Different
+channels or source systems may record the same activity differently.
+Conversely, similar-sounding tasks may represent distinct needs.
+
+Example A: possible equivalent needs
+  Inquire Credit Card Details + Inquire Account Information
+  -> Candidate target: Account Information Inquiry.
+  Combine only if definitions and downstream requirements establish that
+  the distinction is not meaningful. Card details and account details
+  may in fact refer to different information, so keep both initially.
+
+Example B: related but distinct needs
+  Activate Credit Card + Set Initial PIN
+  -> Keep separate targets, even though both belong to Onboarding.
+
+Do not merge simply because tasks have low volume, co-occur frequently,
+share features or belong to the same category. Preserve original labels
+and mappings. If consolidation is approved, form the group label as the
+logical OR of its original member-day labels; deduplicate before counting.
+
+Preserve useful task-level detail for downstream applications. Broad
+categories can be reported separately; category probabilities cannot
+in general be obtained by summing individual task probabilities.
+
+Lifecycle/functional category = where the task fits.
+Customer intent              = what the customer wants.
+Proposed task group          = what the model might predict.
+
+For the current next-day problem, multiple labels can be positive for
+a member on the same day. All-zero days are legitimate observations
+when the tasks are observable and applicable. Do not force mutually
+exclusive labels. Define task eligibility separately from past activity.
+
+5. FEATURE DISCOVERY: WHAT COULD PREDICT THE TASK?
+----------------------------------------------------------------------
+Use product knowledge to identify the customer's state, plausible
+triggers and behavioral nature before searching the data repository.
+
+Example: onboarding tasks such as activation, delivery inquiry and
+initial PIN setup might share a common feature family:
+  - Days since opening or issuance
+  - Delivery status and date
+  - Activation status
+  - Recent onboarding activity
+Each task can also have its own relevant features.
+
+Common feature families across products:
+  Lifecycle: days since card opening / loan origination.
+  Financial state: outstanding card balance / loan balance.
+  Payment cycle: days until card payment / loan installment.
+  History: prior card servicing / prior loan servicing events.
+  Product state: activation status / loan account status.
+
+These are feature concepts, not confirmed available variables.
+
+Task nature helps select candidate feature families:
+  CYCLICAL     : statement/payment cycles; due dates and periodicity.
+  HABITUAL     : repeated inquiries; recency and frequency.
+  EVENT-DRIVEN : activation, loss, dispute; state changes and recent events.
+  MIXED        : more than one mechanism may be relevant.
+  UNKNOWN      : not enough information to assign a pattern.
+
+Examples of state -> trigger -> candidate features:
+  Activate Card: unactivated card -> delivery -> days since issuance,
+  delivery status, activation status.
+  Make Payment: outstanding balance -> approaching due date -> balance,
+  days until due, previous payment behavior.
+  Dispute Transaction: recent transaction -> unrecognized charge ->
+  recent transactions, available alert indicators, prior disputes.
+
+Task history is only one feature family. A member without historical
+servicing tasks may still have useful product, transaction and payment
+information. A missing trigger does not mean a task is impossible.
+
+6. BEHAVIORAL VALIDATION: WHAT DOES THE DATA SUPPORT?
+----------------------------------------------------------------------
+Keep analysis simple and decision-oriented. Reuse existing frequency,
+unique-member and population contribution results. Do not rerun them
+unless definitions or observation windows change.
+
+Analysis A: Task frequency and reach (already available)
+  Measure: raw task counts, unique members, distinct member-task-days.
+  Use: distinguish widespread tasks from repetitive ones; assess support.
+  Caution: raw counts are not next-day positive member-day prevalence.
+
+Analysis B: Population contribution (already available for Credit Cards)
+  Measure: share of observed completions by prior historical activity.
+  Use: understand potential coverage loss from population restrictions.
+  Caution: monthly frozen populations are not daily dynamic populations;
+  contribution is not achieved model recall or evidence of predictability.
+
+Analysis C: Lifecycle event analysis (e.g., account opening)
+  Measure: for each task-positive member-day, days since the latest
+  recorded opening on or before that date. Summarize same day, 1-7,
+  8-30, and >30 days/no recorded opening.
+  Example: if many activations occur 1-7 days after opening, investigate
+  issuance, delivery and recent opening features.
+  Use: update CUSTOMER_STATE, POTENTIAL_TRIGGER, POTENTIAL_FEATURES.
+  Caution: P(recent opening | task) is not P(task | recent opening).
+  Same-day order is unknown; member-level matching does not prove same card.
+
+Analysis D: Task recurrence
+  Measure: deduplicate member-date-task, then use LAG by member and task
+  to measure gaps between consecutive occurrences. Summarize median gap,
+  repeat count, and percentages of observed gaps within 1, 7 and 30 days.
+  Example: monthly payment gaps suggest due-date/cycle features, while
+  short inquiry gaps suggest recency/frequency features.
+  Use: update TASK_NATURE and POTENTIAL_FEATURES.
+  Caution: observed repeat gaps exclude nonrepeaters and are censored;
+  their distribution is not recurrence probability for all customers.
+
+Analysis E: Next-day task transitions
+  Measure: among member-days with task A, percentage followed by task B
+  the next calendar day. Include A -> A; use all A anchors with complete
+  next-day follow-up in the denominator, even when no next-day task occurs.
+  Example: statement inquiry -> payment may suggest inquiry recency as
+  a feature. Compare against a suitable eligible-member-day baseline.
+  Use: update POTENTIAL_TRIGGER and POTENTIAL_FEATURES.
+  Caution: association is not causality or incremental predictive value.
+  Multiple B tasks can follow A, so percentages need not sum to 100%.
+
+Optional same-day overlap: investigate possible redundant logging if
+business definitions are unclear. Do not use co-occurrence alone to
+approve a merge. Defer this if it does not support an immediate decision.
+
+All numerical examples and candidate relationships are hypothetical.
+Validate the final features on held-out model data. Restrict exploratory
+feature selection to development periods and preserve an untouched test
+period. Pilot larger joins before running over the complete history.
+
+7. PRACTICAL IMPLEMENTATION: EXPAND THE EXISTING TASK LIST
+----------------------------------------------------------------------
+Use one row per ORIGINAL task, not one row per proposed group. Start
+with the existing Credit Card task contribution sheet (Tab 7).
+
+Retain existing columns:
+  TASK_NAME, TOTAL_TASK_COUNT, UNIQUE_MEMBERS, POP1_TASK_COUNT,
+  POP2_TASK_COUNT, POP1_PCT, POP2_PCT.
+  If unique members come from another analysis, reconcile the period,
+  eligibility and source grain before combining the metrics.
+
+Append these eight columns to the right:
+
+  1. LIFECYCLE_STAGE     : common functional category.
+  2. CUSTOMER_INTENT     : what the member wants to accomplish.
+  3. PROPOSED_TASK_GROUP : default to the original task; candidate
+                           consolidation only when justified.
+  4. CUSTOMER_STATE      : plausible circumstances before the task.
+  5. POTENTIAL_TRIGGER   : why the task might occur now.
+  6. TASK_NATURE         : cyclical, habitual, event-driven, mixed, unknown.
+  7. POTENTIAL_FEATURES  : candidate predictive information.
+  8. OPEN_QUESTIONS      : unresolved definitions, grouping, eligibility,
+                           feature availability or downstream requirements.
+
+Optional later: TASK_DEFINITION, GROUPING_RATIONALE, TASK_ELIGIBILITY,
+FEATURE_AVAILABILITY, SUPPORTING_ANALYSIS, REVIEW_STATUS. Keep the
+first pass lightweight; add these when they help a decision.
+
+Keep the original task count and population metrics intact. Populate the
+new columns as hypotheses, validate them with product/data owners, and
+revise the mappings as evidence becomes available. Do not enter invented
+counts or treat provisional groups as approved labels.
+
+8. HOW THIS HELPS FUTURE PRODUCT DEVELOPMENT
+----------------------------------------------------------------------
+  Product understanding : common vocabulary and customer journeys.
+  Target design         : avoid redundant labels and preserve useful detail.
+  Feature engineering   : reusable concepts, code patterns and feature families.
+  Population selection  : understand product ownership and task applicability.
+  EDA                   : reuse a small set of decision-oriented analyses.
+  Stakeholder alignment : make assumptions and open questions explicit.
+  Model development     : focus experiments on plausible predictive signals.
+  Knowledge retention   : document what was learned for future product teams.
+
+9. CREDIT CARD IMPLEMENTATION AND NEXT STEPS
+----------------------------------------------------------------------
+  1. Expand the existing task list and review definitions with stakeholders.
+  2. Confirm how individual predictions will be used, acquisition scope,
+     system-generated versus customer-initiated events, and any merges.
+  3. Locate historical product state, transaction and servicing features;
+     check availability dates, refresh frequency, and coverage.
+  4. Run the targeted lifecycle, recurrence and transition analyses.
+  5. Build the initial model with readily available features and a fixed
+     evaluation framework; do not wait for every feature hypothesis.
+  6. Iterate features and models using development validation; assess
+     Top-K ranking, per-task performance, calibration when applicable,
+     no-task days and relevant population segments on representative data.
+  7. Reuse the refined template across Debit Cards, Consumer Lending and
+     other domains. Adapt the categories, labels and features as needed.
+
+Point-in-time rule: a feature must be known by the scoring cutoff. A
+next-day completion, post-cutoff product update or future-defined
+population cannot be used as input. Verify actual source latency.
+
+10. SUGGESTED STAKEHOLDER PROPOSAL
+----------------------------------------------------------------------
+Since CDA will extend to multiple products, we could establish a common
+methodology alongside the current Credit Card model. Every product model
+starts with two questions: what should we predict, and what information
+could help predict it? By mapping tasks to lifecycle stages, customer
+intent and possible task groups, we can make more informed target
+choices. By identifying customer state, triggers and behavioral patterns,
+we can discover meaningful feature families and validate them with simple
+historical analyses. We can start by expanding the existing task list,
+build an initial model in parallel, and refine and reuse this template
+for future products rather than starting from scratch each time.
+
+11. CREDIT CARD TASK MASTER: WORKED EXAMPLES
+----------------------------------------------------------------------
+IMPORTANT SOURCE LIMITATION: The official full task list has not been
+provided in the available project context. The first three entries are
+reported task names from the project discussion. The remaining entries
+are illustrative candidate tasks (including previously discussed names),
+not a reconstruction of the official taxonomy. These 30 examples cover
+all proposed functional categories. Use only matching actual tasks;
+replace illustrative names with the exact source names and add any
+missing official tasks. All mappings, triggers and feature ideas require
+validation. The existing numerical columns are intentionally blank.
+
+Section 12 in this same file contains the entries in tab-separated,
+spreadsheet-ready format, including blank quantitative columns. Paste
+matching new columns into the actual Tab 7 by exact TASK_NAME; do not
+overwrite existing counts.
+
+01. Open Credit Card Account
+----------------------------------------------------------------------
+Source status: Reported task name; proposed mapping
+LIFECYCLE_STAGE: Acquisition
+CUSTOMER_INTENT: Obtain a new credit card
+PROPOSED_TASK_GROUP: Open Credit Card Account
+CUSTOMER_STATE: Prospective applicant or existing owner seeking another card
+POTENTIAL_TRIGGER: Credit need or offer engagement
+TASK_NATURE: Event-driven / mixed
+POTENTIAL_FEATURES: Existing products; prior applications; offer interactions; tenure
+OPEN_QUESTIONS: Is opening an application, approval or booked account? Is acquisition in
+                scope?
+
+02. Activate Credit Card
+----------------------------------------------------------------------
+Source status: Reported task name; proposed mapping
+LIFECYCLE_STAGE: Onboarding & Activation
+CUSTOMER_INTENT: Enable card usage
+PROPOSED_TASK_GROUP: Activate Credit Card
+CUSTOMER_STATE: Issued card requiring activation
+POTENTIAL_TRIGGER: Card delivery or replacement
+TASK_NATURE: Event-driven
+POTENTIAL_FEATURES: Days since issuance; delivery status; activation status; prior
+                    onboarding activity
+OPEN_QUESTIONS: Does this include replacement cards? Is activation status available as of
+                cutoff?
+
+03. Inquire Transactions
+----------------------------------------------------------------------
+Source status: Reported task name; proposed mapping
+LIFECYCLE_STAGE: Transactions & Usage
+CUSTOMER_INTENT: Review recent transactions
+PROPOSED_TASK_GROUP: Inquire Transactions
+CUSTOMER_STATE: Member with transaction activity or a need to review history
+POTENTIAL_TRIGGER: Recent purchase, posted charge or periodic review
+TASK_NATURE: Habitual / mixed
+POTENTIAL_FEATURES: Transaction recency and counts; spend; prior inquiry recency; digital
+                    visits
+OPEN_QUESTIONS: Does this cover pending and posted transactions? Are channels consistently
+                logged?
+
+04. Apply for Credit Card
+----------------------------------------------------------------------
+Source status: Illustrative example; verify actual task name
+LIFECYCLE_STAGE: Acquisition
+CUSTOMER_INTENT: Submit a card application
+PROPOSED_TASK_GROUP: Apply for Credit Card
+CUSTOMER_STATE: Prospective applicant or existing owner
+POTENTIAL_TRIGGER: Offer or new credit requirement
+TASK_NATURE: Event-driven / mixed
+POTENTIAL_FEATURES: Prior offer engagement; application state; existing products
+OPEN_QUESTIONS: Is application a distinct completed event from account opening?
+
+05. Inquire About Offers
+----------------------------------------------------------------------
+Source status: Illustrative example; verify actual task name
+LIFECYCLE_STAGE: Acquisition
+CUSTOMER_INTENT: Understand available card offers
+PROPOSED_TASK_GROUP: Inquire About Offers
+CUSTOMER_STATE: Prospect or current cardholder
+POTENTIAL_TRIGGER: New offer or credit need
+TASK_NATURE: Mixed
+POTENTIAL_FEATURES: Offer exposure; prior inquiries; product portfolio; campaign dates if
+                    available
+OPEN_QUESTIONS: Are these acquisition offers or existing-card benefits? Split if definitions
+                differ.
+
+06. Set Initial PIN
+----------------------------------------------------------------------
+Source status: Illustrative example; verify actual task name
+LIFECYCLE_STAGE: Onboarding & Activation
+CUSTOMER_INTENT: Establish a PIN for use
+PROPOSED_TASK_GROUP: Set Initial PIN
+CUSTOMER_STATE: Issued card without PIN setup
+POTENTIAL_TRIGGER: Delivery or activation
+TASK_NATURE: Event-driven
+POTENTIAL_FEATURES: Days since issuance; PIN setup flag (never PIN value); activation state
+OPEN_QUESTIONS: Is initial setup distinguishable from change/reset?
+
+07. Inquire Card Delivery
+----------------------------------------------------------------------
+Source status: Illustrative example; verify actual task name
+LIFECYCLE_STAGE: Onboarding & Activation
+CUSTOMER_INTENT: Find out when the card will arrive
+PROPOSED_TASK_GROUP: Inquire Card Delivery
+CUSTOMER_STATE: Card ordered or dispatched
+POTENTIAL_TRIGGER: Delivery wait or tracking update
+TASK_NATURE: Event-driven
+POTENTIAL_FEATURES: Days since order; shipment status; expected delivery date
+OPEN_QUESTIONS: Is delivery tracking historically available? Includes replacement?
+
+08. Inquire Credit Card Details
+----------------------------------------------------------------------
+Source status: Illustrative example; verify actual task name
+LIFECYCLE_STAGE: Account & Card Management
+CUSTOMER_INTENT: Retrieve card-specific information
+PROPOSED_TASK_GROUP: Inquire Credit Card Details (candidate: Account Information Inquiry)
+CUSTOMER_STATE: Cardholder needing card details
+POTENTIAL_TRIGGER: Account review or planned use
+TASK_NATURE: Mixed
+POTENTIAL_FEATURES: Card tenure; recent usage; prior detail inquiries; app activity
+OPEN_QUESTIONS: Do card details differ from account information? Never include sensitive
+                card credentials.
+
+09. Inquire Account Information
+----------------------------------------------------------------------
+Source status: Illustrative example; verify actual task name
+LIFECYCLE_STAGE: Account & Card Management
+CUSTOMER_INTENT: Retrieve account information
+PROPOSED_TASK_GROUP: Inquire Account Information (candidate: Account Information Inquiry)
+CUSTOMER_STATE: Account holder needing account details
+POTENTIAL_TRIGGER: Account review or product change
+TASK_NATURE: Mixed
+POTENTIAL_FEATURES: Account status; tenure; prior account inquiries; recent changes
+OPEN_QUESTIONS: Confirm semantic equivalence and routing requirements before any merge.
+
+10. Change Credit Limit
+----------------------------------------------------------------------
+Source status: Illustrative example; verify actual task name
+LIFECYCLE_STAGE: Account & Card Management
+CUSTOMER_INTENT: Modify available credit capacity
+PROPOSED_TASK_GROUP: Change Credit Limit
+CUSTOMER_STATE: Member with an existing credit limit
+POTENTIAL_TRIGGER: Changed spending or credit requirement
+TASK_NATURE: Mixed
+POTENTIAL_FEATURES: Current limit; utilization; spending changes; prior limit requests
+OPEN_QUESTIONS: Does this include increases and decreases or bank-initiated changes?
+
+11. Change PIN
+----------------------------------------------------------------------
+Source status: Illustrative example; verify actual task name
+LIFECYCLE_STAGE: Account & Card Management
+CUSTOMER_INTENT: Modify a known PIN
+PROPOSED_TASK_GROUP: Change PIN
+CUSTOMER_STATE: Member with an established PIN
+POTENTIAL_TRIGGER: Preference or security concern
+TASK_NATURE: Event-driven / mixed
+POTENTIAL_FEATURES: Card tenure; prior PIN-related events; security events
+OPEN_QUESTIONS: Is changing a PIN distinct from forgotten-PIN reset?
+
+12. Reset PIN
+----------------------------------------------------------------------
+Source status: Illustrative example; verify actual task name
+LIFECYCLE_STAGE: Account & Card Management
+CUSTOMER_INTENT: Restore access when PIN is forgotten or blocked
+PROPOSED_TASK_GROUP: Reset PIN
+CUSTOMER_STATE: Member with access issue
+POTENTIAL_TRIGGER: Failed PIN attempt or forgotten PIN
+TASK_NATURE: Event-driven
+POTENTIAL_FEATURES: Prior access failures; lock status; prior reset activity
+OPEN_QUESTIONS: Are failure indicators available before the task? Never use actual PIN
+                values.
+
+13. Update Account Information
+----------------------------------------------------------------------
+Source status: Illustrative example; verify actual task name
+LIFECYCLE_STAGE: Account & Card Management
+CUSTOMER_INTENT: Update account or contact details
+PROPOSED_TASK_GROUP: Update Account Information
+CUSTOMER_STATE: Existing account holder
+POTENTIAL_TRIGGER: Change in personal information or verification request
+TASK_NATURE: Event-driven / mixed
+POTENTIAL_FEATURES: Prior profile updates; account tenure; verification reminders
+OPEN_QUESTIONS: Is this product-specific or member-wide? What details are recorded?
+
+14. Inquire Credit Limit
+----------------------------------------------------------------------
+Source status: Illustrative example; verify actual task name
+LIFECYCLE_STAGE: Account & Card Management
+CUSTOMER_INTENT: Understand credit limit or available credit
+PROPOSED_TASK_GROUP: Inquire Credit Limit
+CUSTOMER_STATE: Existing cardholder
+POTENTIAL_TRIGGER: Planned purchase or changing utilization
+TASK_NATURE: Habitual / mixed
+POTENTIAL_FEATURES: Limit; available credit; utilization; prior inquiries
+OPEN_QUESTIONS: Does this overlap with balance or account information inquiries?
+
+15. Inquire Statement
+----------------------------------------------------------------------
+Source status: Illustrative example; verify actual task name
+LIFECYCLE_STAGE: Billing & Payments
+CUSTOMER_INTENT: Review statement and charges
+PROPOSED_TASK_GROUP: Inquire Statement
+CUSTOMER_STATE: Cardholder with billing history
+POTENTIAL_TRIGGER: Statement generation
+TASK_NATURE: Cyclical / habitual
+POTENTIAL_FEATURES: Days since statement; statement balance; historical statement inquiries
+OPEN_QUESTIONS: Does statement viewing count as completion across channels?
+
+16. Inquire Balance
+----------------------------------------------------------------------
+Source status: Illustrative example; verify actual task name
+LIFECYCLE_STAGE: Billing & Payments
+CUSTOMER_INTENT: Understand current or outstanding balance
+PROPOSED_TASK_GROUP: Inquire Balance
+CUSTOMER_STATE: Existing cardholder with account balance
+POTENTIAL_TRIGGER: New transaction or payment planning
+TASK_NATURE: Habitual / cyclical
+POTENTIAL_FEATURES: Balance; recent transactions; days to due date; inquiry recency
+OPEN_QUESTIONS: Which balance is meant: current, statement or available credit?
+
+17. Make Payment
+----------------------------------------------------------------------
+Source status: Illustrative example; verify actual task name
+LIFECYCLE_STAGE: Billing & Payments
+CUSTOMER_INTENT: Repay outstanding card balance
+PROPOSED_TASK_GROUP: Make Payment
+CUSTOMER_STATE: Cardholder with a payment obligation
+POTENTIAL_TRIGGER: Approaching due date or available funds
+TASK_NATURE: Cyclical / mixed
+POTENTIAL_FEATURES: Outstanding balance; days to due; past payments; autopay status
+OPEN_QUESTIONS: Are scheduled automatic payments recorded as customer tasks?
+
+18. Set Up Autopay
+----------------------------------------------------------------------
+Source status: Illustrative example; verify actual task name
+LIFECYCLE_STAGE: Billing & Payments
+CUSTOMER_INTENT: Automate future card payments
+PROPOSED_TASK_GROUP: Set Up Autopay
+CUSTOMER_STATE: Member without active autopay
+POTENTIAL_TRIGGER: New account or billing reminder
+TASK_NATURE: Event-driven
+POTENTIAL_FEATURES: Autopay status; days since opening; prior missed or manual payments
+OPEN_QUESTIONS: Does this include changing existing autopay settings?
+
+19. Change Payment Due Date
+----------------------------------------------------------------------
+Source status: Illustrative example; verify actual task name
+LIFECYCLE_STAGE: Billing & Payments
+CUSTOMER_INTENT: Adjust payment timing
+PROPOSED_TASK_GROUP: Change Payment Due Date
+CUSTOMER_STATE: Cardholder with established billing schedule
+POTENTIAL_TRIGGER: Cash-flow or scheduling preference
+TASK_NATURE: Event-driven / mixed
+POTENTIAL_FEATURES: Current billing cycle; payment timing history; account tenure
+OPEN_QUESTIONS: Is this a supported task and are historical due-date changes available?
+
+20. Inquire Payment Status
+----------------------------------------------------------------------
+Source status: Illustrative example; verify actual task name
+LIFECYCLE_STAGE: Billing & Payments
+CUSTOMER_INTENT: Confirm whether a payment was processed
+PROPOSED_TASK_GROUP: Inquire Payment Status
+CUSTOMER_STATE: Member with recent payment activity
+POTENTIAL_TRIGGER: Pending or delayed posting
+TASK_NATURE: Event-driven / mixed
+POTENTIAL_FEATURES: Days since payment; posting status; payment channel; prior inquiries
+OPEN_QUESTIONS: Can pending status be observed before the task?
+
+21. Inquire Rewards
+----------------------------------------------------------------------
+Source status: Illustrative example; verify actual task name
+LIFECYCLE_STAGE: Rewards & Benefits
+CUSTOMER_INTENT: Understand available rewards or cashback
+PROPOSED_TASK_GROUP: Inquire Rewards
+CUSTOMER_STATE: Member with a rewards-enabled card
+POTENTIAL_TRIGGER: Reward accumulation or expiry
+TASK_NATURE: Habitual / mixed
+POTENTIAL_FEATURES: Rewards balance; reward expiry; eligible spending; prior inquiries
+OPEN_QUESTIONS: Are rewards and cashback separate products or intents?
+
+22. Redeem Rewards
+----------------------------------------------------------------------
+Source status: Illustrative example; verify actual task name
+LIFECYCLE_STAGE: Rewards & Benefits
+CUSTOMER_INTENT: Use accumulated rewards
+PROPOSED_TASK_GROUP: Redeem Rewards
+CUSTOMER_STATE: Member with redeemable rewards
+POTENTIAL_TRIGGER: Reward threshold, expiry or purchase plan
+TASK_NATURE: Event-driven / mixed
+POTENTIAL_FEATURES: Redeemable balance; expiry; prior redemptions; spending
+OPEN_QUESTIONS: Are rewards balances available point-in-time?
+
+23. Inquire Card Benefits
+----------------------------------------------------------------------
+Source status: Illustrative example; verify actual task name
+LIFECYCLE_STAGE: Rewards & Benefits
+CUSTOMER_INTENT: Understand card benefits
+PROPOSED_TASK_GROUP: Inquire Card Benefits
+CUSTOMER_STATE: Member with a benefits-enabled card
+POTENTIAL_TRIGGER: Travel, purchase or benefit communication
+TASK_NATURE: Mixed
+POTENTIAL_FEATURES: Card type; benefit eligibility; prior benefit inquiries; recent usage
+OPEN_QUESTIONS: Does this include offer inquiries or distinct benefits?
+
+24. Dispute Transaction
+----------------------------------------------------------------------
+Source status: Illustrative example; verify actual task name
+LIFECYCLE_STAGE: Security & Exceptions
+CUSTOMER_INTENT: Resolve a disputed charge
+PROPOSED_TASK_GROUP: Dispute Transaction
+CUSTOMER_STATE: Member with recent transaction activity
+POTENTIAL_TRIGGER: Unrecognized or incorrect charge
+TASK_NATURE: Event-driven
+POTENTIAL_FEATURES: Recent transaction counts; merchant category; prior disputes; available
+                    alert indicators
+OPEN_QUESTIONS: Distinguish fraud from billing disputes if downstream actions differ.
+
+25. Alert on Fraud
+----------------------------------------------------------------------
+Source status: Illustrative example; verify actual task name
+LIFECYCLE_STAGE: Security & Exceptions
+CUSTOMER_INTENT: Possibly report suspected fraud (definition unknown)
+PROPOSED_TASK_GROUP: Pending: verify whether this is a customer task
+CUSTOMER_STATE: Potentially affected account
+POTENTIAL_TRIGGER: Suspicious transaction or alert
+TASK_NATURE: Unknown / event-driven
+POTENTIAL_FEATURES: Prior alert indicators; recent transaction patterns; card status
+OPEN_QUESTIONS: Is the event bank-generated or customer-initiated? If bank-generated,
+                consider as feature rather than target.
+
+26. Report Lost Card
+----------------------------------------------------------------------
+Source status: Illustrative example; verify actual task name
+LIFECYCLE_STAGE: Security & Exceptions
+CUSTOMER_INTENT: Report a missing or stolen card
+PROPOSED_TASK_GROUP: Report Lost Card
+CUSTOMER_STATE: Member with a card that may be missing
+POTENTIAL_TRIGGER: Loss or theft
+TASK_NATURE: Event-driven
+POTENTIAL_FEATURES: Card status; recent relevant servicing; prior loss reports
+OPEN_QUESTIONS: Are lost and stolen cards recorded separately? Signal may be limited.
+
+27. Block Card
+----------------------------------------------------------------------
+Source status: Illustrative example; verify actual task name
+LIFECYCLE_STAGE: Security & Exceptions
+CUSTOMER_INTENT: Prevent further card usage
+PROPOSED_TASK_GROUP: Block Card
+CUSTOMER_STATE: Member concerned about card security
+POTENTIAL_TRIGGER: Loss, fraud concern or temporary lock request
+TASK_NATURE: Event-driven
+POTENTIAL_FEATURES: Card lock status; prior alerts; recent servicing
+OPEN_QUESTIONS: Is temporary lock distinct from permanent blocking? Customer-initiated?
+
+28. Request Replacement Card
+----------------------------------------------------------------------
+Source status: Illustrative example; verify actual task name
+LIFECYCLE_STAGE: Security & Exceptions
+CUSTOMER_INTENT: Obtain a replacement card
+PROPOSED_TASK_GROUP: Request Replacement Card
+CUSTOMER_STATE: Member with damaged, lost, stolen or expiring card
+POTENTIAL_TRIGGER: Loss, damage or expiry
+TASK_NATURE: Event-driven
+POTENTIAL_FEATURES: Days to expiry; card status; loss report; prior replacement
+OPEN_QUESTIONS: Separate expiry-driven, damage and security replacements if meaningful.
+
+29. Close Credit Card Account
+----------------------------------------------------------------------
+Source status: Illustrative example; verify actual task name
+LIFECYCLE_STAGE: Closure & Retention
+CUSTOMER_INTENT: End a credit card account
+PROPOSED_TASK_GROUP: Close Credit Card Account
+CUSTOMER_STATE: Existing cardholder considering closure
+POTENTIAL_TRIGGER: Reduced use, dissatisfaction or fees
+TASK_NATURE: Mixed
+POTENTIAL_FEATURES: Usage trends; balance; tenure; recent complaints; fees if available
+OPEN_QUESTIONS: Does closing the account differ from canceling a physical card?
+
+30. Inquire About Retention Offers
+----------------------------------------------------------------------
+Source status: Illustrative example; verify actual task name
+LIFECYCLE_STAGE: Closure & Retention
+CUSTOMER_INTENT: Explore alternatives to closing an account
+PROPOSED_TASK_GROUP: Inquire About Retention Offers
+CUSTOMER_STATE: Existing cardholder considering product changes
+POTENTIAL_TRIGGER: Fee renewal or closure discussion
+TASK_NATURE: Mixed
+POTENTIAL_FEATURES: Tenure; usage trends; fees; previous retention interactions
+OPEN_QUESTIONS: Is this a customer task or agent-generated offer? Is retention in scope?
+
+12. CREDIT CARD TASK MASTER: COPY-PASTE TABLE (TAB-SEPARATED)
+----------------------------------------------------------------------
+Copy the header and all 30 rows below into Excel if a column-based
+view is preferred. These are the same provisional mappings as Section 11.
+
+TASK_NAME	TOTAL_TASK_COUNT	UNIQUE_MEMBERS	POP1_TASK_COUNT	POP2_TASK_COUNT	POP1_PCT	POP2_PCT	LIFECYCLE_STAGE	CUSTOMER_INTENT	PROPOSED_TASK_GROUP	CUSTOMER_STATE	POTENTIAL_TRIGGER	TASK_NATURE	POTENTIAL_FEATURES	OPEN_QUESTIONS	SOURCE_STATUS
+Open Credit Card Account							Acquisition	Obtain a new credit card	Open Credit Card Account	Prospective applicant or existing owner seeking another card	Credit need or offer engagement	Event-driven / mixed	Existing products; prior applications; offer interactions; tenure	Is opening an application, approval or booked account? Is acquisition in scope?	Reported name; mapping provisional
+Activate Credit Card							Onboarding & Activation	Enable card usage	Activate Credit Card	Issued card requiring activation	Card delivery or replacement	Event-driven	Days since issuance; delivery status; activation status; prior onboarding activity	Does this include replacement cards? Is activation status available as of cutoff?	Reported name; mapping provisional
+Inquire Transactions							Transactions & Usage	Review recent transactions	Inquire Transactions	Member with transaction activity or a need to review history	Recent purchase, posted charge or periodic review	Habitual / mixed	Transaction recency and counts; spend; prior inquiry recency; digital visits	Does this cover pending and posted transactions? Are channels consistently logged?	Reported name; mapping provisional
+Apply for Credit Card							Acquisition	Submit a card application	Apply for Credit Card	Prospective applicant or existing owner	Offer or new credit requirement	Event-driven / mixed	Prior offer engagement; application state; existing products	Is application a distinct completed event from account opening?	Illustrative; verify actual task name
+Inquire About Offers							Acquisition	Understand available card offers	Inquire About Offers	Prospect or current cardholder	New offer or credit need	Mixed	Offer exposure; prior inquiries; product portfolio; campaign dates if available	Are these acquisition offers or existing-card benefits? Split if definitions differ.	Illustrative; verify actual task name
+Set Initial PIN							Onboarding & Activation	Establish a PIN for use	Set Initial PIN	Issued card without PIN setup	Delivery or activation	Event-driven	Days since issuance; PIN setup flag (never PIN value); activation state	Is initial setup distinguishable from change/reset?	Illustrative; verify actual task name
+Inquire Card Delivery							Onboarding & Activation	Find out when the card will arrive	Inquire Card Delivery	Card ordered or dispatched	Delivery wait or tracking update	Event-driven	Days since order; shipment status; expected delivery date	Is delivery tracking historically available? Includes replacement?	Illustrative; verify actual task name
+Inquire Credit Card Details							Account & Card Management	Retrieve card-specific information	Inquire Credit Card Details (candidate: Account Information Inquiry)	Cardholder needing card details	Account review or planned use	Mixed	Card tenure; recent usage; prior detail inquiries; app activity	Do card details differ from account information? Never include sensitive card credentials.	Illustrative; verify actual task name
+Inquire Account Information							Account & Card Management	Retrieve account information	Inquire Account Information (candidate: Account Information Inquiry)	Account holder needing account details	Account review or product change	Mixed	Account status; tenure; prior account inquiries; recent changes	Confirm semantic equivalence and routing requirements before any merge.	Illustrative; verify actual task name
+Change Credit Limit							Account & Card Management	Modify available credit capacity	Change Credit Limit	Member with an existing credit limit	Changed spending or credit requirement	Mixed	Current limit; utilization; spending changes; prior limit requests	Does this include increases and decreases or bank-initiated changes?	Illustrative; verify actual task name
+Change PIN							Account & Card Management	Modify a known PIN	Change PIN	Member with an established PIN	Preference or security concern	Event-driven / mixed	Card tenure; prior PIN-related events; security events	Is changing a PIN distinct from forgotten-PIN reset?	Illustrative; verify actual task name
+Reset PIN							Account & Card Management	Restore access when PIN is forgotten or blocked	Reset PIN	Member with access issue	Failed PIN attempt or forgotten PIN	Event-driven	Prior access failures; lock status; prior reset activity	Are failure indicators available before the task? Never use actual PIN values.	Illustrative; verify actual task name
+Update Account Information							Account & Card Management	Update account or contact details	Update Account Information	Existing account holder	Change in personal information or verification request	Event-driven / mixed	Prior profile updates; account tenure; verification reminders	Is this product-specific or member-wide? What details are recorded?	Illustrative; verify actual task name
+Inquire Credit Limit							Account & Card Management	Understand credit limit or available credit	Inquire Credit Limit	Existing cardholder	Planned purchase or changing utilization	Habitual / mixed	Limit; available credit; utilization; prior inquiries	Does this overlap with balance or account information inquiries?	Illustrative; verify actual task name
+Inquire Statement							Billing & Payments	Review statement and charges	Inquire Statement	Cardholder with billing history	Statement generation	Cyclical / habitual	Days since statement; statement balance; historical statement inquiries	Does statement viewing count as completion across channels?	Illustrative; verify actual task name
+Inquire Balance							Billing & Payments	Understand current or outstanding balance	Inquire Balance	Existing cardholder with account balance	New transaction or payment planning	Habitual / cyclical	Balance; recent transactions; days to due date; inquiry recency	Which balance is meant: current, statement or available credit?	Illustrative; verify actual task name
+Make Payment							Billing & Payments	Repay outstanding card balance	Make Payment	Cardholder with a payment obligation	Approaching due date or available funds	Cyclical / mixed	Outstanding balance; days to due; past payments; autopay status	Are scheduled automatic payments recorded as customer tasks?	Illustrative; verify actual task name
+Set Up Autopay							Billing & Payments	Automate future card payments	Set Up Autopay	Member without active autopay	New account or billing reminder	Event-driven	Autopay status; days since opening; prior missed or manual payments	Does this include changing existing autopay settings?	Illustrative; verify actual task name
+Change Payment Due Date							Billing & Payments	Adjust payment timing	Change Payment Due Date	Cardholder with established billing schedule	Cash-flow or scheduling preference	Event-driven / mixed	Current billing cycle; payment timing history; account tenure	Is this a supported task and are historical due-date changes available?	Illustrative; verify actual task name
+Inquire Payment Status							Billing & Payments	Confirm whether a payment was processed	Inquire Payment Status	Member with recent payment activity	Pending or delayed posting	Event-driven / mixed	Days since payment; posting status; payment channel; prior inquiries	Can pending status be observed before the task?	Illustrative; verify actual task name
+Inquire Rewards							Rewards & Benefits	Understand available rewards or cashback	Inquire Rewards	Member with a rewards-enabled card	Reward accumulation or expiry	Habitual / mixed	Rewards balance; reward expiry; eligible spending; prior inquiries	Are rewards and cashback separate products or intents?	Illustrative; verify actual task name
+Redeem Rewards							Rewards & Benefits	Use accumulated rewards	Redeem Rewards	Member with redeemable rewards	Reward threshold, expiry or purchase plan	Event-driven / mixed	Redeemable balance; expiry; prior redemptions; spending	Are rewards balances available point-in-time?	Illustrative; verify actual task name
+Inquire Card Benefits							Rewards & Benefits	Understand card benefits	Inquire Card Benefits	Member with a benefits-enabled card	Travel, purchase or benefit communication	Mixed	Card type; benefit eligibility; prior benefit inquiries; recent usage	Does this include offer inquiries or distinct benefits?	Illustrative; verify actual task name
+Dispute Transaction							Security & Exceptions	Resolve a disputed charge	Dispute Transaction	Member with recent transaction activity	Unrecognized or incorrect charge	Event-driven	Recent transaction counts; merchant category; prior disputes; available alert indicators	Distinguish fraud from billing disputes if downstream actions differ.	Illustrative; verify actual task name
+Alert on Fraud							Security & Exceptions	Possibly report suspected fraud (definition unknown)	Pending: verify whether this is a customer task	Potentially affected account	Suspicious transaction or alert	Unknown / event-driven	Prior alert indicators; recent transaction patterns; card status	Is the event bank-generated or customer-initiated? If bank-generated, consider as feature rather than target.	Illustrative; verify actual task name
+Report Lost Card							Security & Exceptions	Report a missing or stolen card	Report Lost Card	Member with a card that may be missing	Loss or theft	Event-driven	Card status; recent relevant servicing; prior loss reports	Are lost and stolen cards recorded separately? Signal may be limited.	Illustrative; verify actual task name
+Block Card							Security & Exceptions	Prevent further card usage	Block Card	Member concerned about card security	Loss, fraud concern or temporary lock request	Event-driven	Card lock status; prior alerts; recent servicing	Is temporary lock distinct from permanent blocking? Customer-initiated?	Illustrative; verify actual task name
+Request Replacement Card							Security & Exceptions	Obtain a replacement card	Request Replacement Card	Member with damaged, lost, stolen or expiring card	Loss, damage or expiry	Event-driven	Days to expiry; card status; loss report; prior replacement	Separate expiry-driven, damage and security replacements if meaningful.	Illustrative; verify actual task name
+Close Credit Card Account							Closure & Retention	End a credit card account	Close Credit Card Account	Existing cardholder considering closure	Reduced use, dissatisfaction or fees	Mixed	Usage trends; balance; tenure; recent complaints; fees if available	Does closing the account differ from canceling a physical card?	Illustrative; verify actual task name
+Inquire About Retention Offers							Closure & Retention	Explore alternatives to closing an account	Inquire About Retention Offers	Existing cardholder considering product changes	Fee renewal or closure discussion	Mixed	Tenure; usage trends; fees; previous retention interactions	Is this a customer task or agent-generated offer? Is retention in scope?	Illustrative; verify actual task name
+
+END OF DRAFT FRAMEWORK
