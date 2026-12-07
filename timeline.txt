@@ -1,0 +1,28 @@
+Phase	Activity	Description	Owner	Estimated Working Days	Target Timeline	Status
+Data Understanding	Population Definition and Analysis	Population segmentation, historical stability and migration analysis	Data Scientist	-	-	Completed
+Data Understanding	Initial Task Analysis	Credit Card task identification, categorization, volumes and population contribution	Data Scientist	-	-	Completed
+Research and Discovery	Task Master Expansion	Detailed task understanding, customer intent, potential triggers and feature identification	Data Scientist	2	Dec 7-8	Pending
+Research and Discovery	Exploratory Data Analysis (EDA)	Channel distribution, customer journeys, task recurrence and cross-task behavioral analysis	Data Scientist	3	Dec 9-11	Pending
+Research and Discovery	Target Refinement	Review task combinations, exclusions and appropriate prediction granularity	Data Scientist	1	Dec 14	Pending
+Research and Discovery	Feature Discovery and Assessment	Consolidate feature requirements, assess availability and prioritize feature development	Data Scientist	1-2	Dec 14-15	Pending
+Modeling Design	Modeling Framework Design	Finalize dataset structure, target definition, sampling approach and evaluation methodology	Data Scientist	2	Dec 16-17	Pending
+Data Development	Feature and Dataset Development	Develop historical features, target variables and modeling dataset	Data Developer	Parallel	Dec 14-23	Pending
+Modeling Design	Target and Population Analysis	Analyze target prevalence, class imbalance, population coverage and sampling suitability	Data Scientist	2	Dec 18-21	Pending
+Data Preparation	Data Cleaning and Modeling Dataset EDA	Assess missing values, outliers, feature distributions, data consistency and temporal leakage	Data Scientist	2	Dec 22-23	Pending
+Model Development	Baseline Model Development	Initial feature preparation, model training, task propensity scoring and ranking	Data Scientist	3	Dec 24-29	Pending
+Model Development	Initial Model Evaluation	Evaluate task-level performance, Top-K predictions and population-level performance	Data Scientist	2	Dec 30-31	Pending
+Model Enhancement	Model Diagnostics and Feature Refinement	Identify model weaknesses, analyze predictive drivers and recommend additional features	Data Scientist	3-5	Early January	Pending
+Model Enhancement	Additional Feature Development	Develop additional features based on analytical findings and model diagnostics	Data Developer	Parallel	January	Pending
+Model Enhancement	Model Optimization and Experiments	Feature selection, population experiments, model comparison, hyperparameter tuning and probability calibration	Data Scientist	5-7	January	Pending
+Model Validation	Final Model Evaluation	Comprehensive out-of-time validation, robustness assessment and final model selection	Data Scientist	3-5	January	Pending
+Implementation	Production Implementation	Daily scoring pipeline, automation, output integration and production validation	Joint	To be assessed	TBD	Pending
+
+
+
+The proposed timelines are indicative and subject to data availability, feature development, stakeholder alignment, computational requirements and analytical findings.
+
+Development estimates account for manual coding, debugging, troubleshooting and validation in the absence of AI-assisted development tools.
+
+Model development will follow an iterative approach, with additional feature requirements identified through exploratory analysis, model diagnostics and performance evaluation.
+
+The December-end milestone represents an initial working baseline model with preliminary performance results, rather than a fully optimized or production-ready solution. There are effectively 18 working days remaining if we exclude weekends and Christmas, before accounting for personal leave.
