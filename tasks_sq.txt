@@ -1,0 +1,815 @@
+======================================================================
+CREDIT CARD TASK PREDICTION
+FOCUSED TASK ANALYSIS AND FEATURE DISCOVERY
+Snowflake SQL | Read-only queries | Working reference
+======================================================================
+
+1. PURPOSE AND SCOPE
+----------------------------------------------------------------------
+
+The immediate objective is to develop an initial Credit Card model that
+estimates the probability of each selected task occurring for a member
+on the following day, irrespective of channel.
+
+Use the existing CRC_FLAG = 1 task inventory as the starting point.
+Retain, combine or exclude targets only after reviewing their meaning
+and downstream usefulness. Do not delay the baseline while attempting
+to perfect every task definition.
+
+Two questions drive this work:
+  1. What should we predict? (Target design)
+  2. What information could help predict it? (Feature discovery)
+
+First, expand the existing task list with:
+  LIFECYCLE_STAGE, CUSTOMER_INTENT, PROPOSED_TASK_GROUP,
+  TARGET_DECISION, CUSTOMER_STATE, POTENTIAL_TRIGGER, TASK_NATURE,
+  POTENTIAL_FEATURES, OPEN_QUESTIONS.
+
+Keep the existing task volumes, unique-member counts and population
+contribution metrics. Use the analyses below to refine this mapping.
+
+FOUR CORE ANALYSES
+
+Tab 9  - Channel distribution: understand how tasks are recorded.
+Tab 10 - Account-opening journey: identify lifecycle-related tasks.
+Tab 11 - Same-task recurrence: identify useful history windows.
+Tab 12 - Cross-task relationships: same-day, next-day and within 30D.
+
+An optional short query at the end measures distinct task breadth per
+active member-day. It is useful for label design and Top-K evaluation,
+but skip it if the same metric is already available in dataset profiling.
+
+WHY ADD SAME-DAY AND LONGER-WINDOW RELATIONSHIPS?
+
+Same-day: helps identify complementary tasks, possible duplicate
+recording conventions and operational steps. It also helps us understand
+why several labels can be positive for one member on the same day.
+
+Next-day: directly aligned to our prediction horizon. It suggests
+previous-day task indicators and short-term historical predictors.
+
+Within 7/30 days: identifies delayed journeys that a next-day-only
+analysis would miss. It suggests longer recency/frequency features.
+This does NOT change the model target horizon from one day to 30 days.
+
+Same-task recurrence is handled separately by LEAD, avoiding an
+unnecessary self-join for repeat behavior. Tab 12 excludes A = B to
+avoid duplicating that analysis.
+
+DATA AND EXECUTION ASSUMPTIONS
+
+RAW_TASKS is an illustrative consolidated source table or view containing:
+  MEMBER_ID, TASK_DATE, TASK_NAME, CRC_FLAG, CHANNEL
+
+Use the version retaining CHANNEL for Tab 9. If the data are still in
+three source tables, map their task names, dates and channel fields to a
+common schema before running these queries. Do not assume channel names
+match the illustrative values below.
+
+The source should contain completed task records only. If attempts or
+other event statuses are present, apply the agreed completion filter.
+Bank-initiated activities may be retained for exploratory feature
+analysis even if ultimately excluded from the target list.
+
+Available illustrative source history: 2024-11-01 through 2026-10-31.
+Main outcome period: 2025-11-01 through 2026-10-31.
+All date filters use inclusive starts and exclusive ends.
+Normalize timestamps to the correct business calendar/time zone before
+casting to DATE. Verify that source coverage is complete for the windows.
+
+Tabs 10-12 deduplicate at MEMBER_ID + calendar date + TASK_NAME.
+Tab 9 additionally retains CHANNEL, so its denominator differs.
+These are task-positive member-day analyses, not the complete eligible
+banking population. They do not estimate next-day population prevalence.
+No permanent tables, population joins or full member-day expansion are
+required. SQL has been logically reviewed but not executed in Snowflake.
+
+======================================================================
+TAB 9 - CHANNEL DISTRIBUTION
+======================================================================
+
+QUESTION
+  Where is each Credit Card task performed or recorded: App, Web,
+  Chat or Call? Are some tasks specific to assisted channels?
+
+SQL
+----------------------------------------------------------------------
+
+WITH CHANNEL_EVENTS AS (
+    SELECT
+        MEMBER_ID,
+        TASK_DATE::DATE AS TASK_DT,
+        TASK_NAME,
+        CASE
+            WHEN UPPER(TRIM(CHANNEL)) = 'APP'  THEN 'APP'
+            WHEN UPPER(TRIM(CHANNEL)) = 'WEB'  THEN 'WEB'
+            WHEN UPPER(TRIM(CHANNEL)) = 'CHAT' THEN 'CHAT'
+            WHEN UPPER(TRIM(CHANNEL)) = 'CALL' THEN 'CALL'
+            ELSE 'OTHER'
+        END AS CHANNEL_GROUP,
+        COUNT(*) AS RAW_COUNT
+    FROM RAW_TASKS
+    WHERE CRC_FLAG = 1
+      AND TASK_DATE >= '2025-11-01'
+      AND TASK_DATE <  '2026-11-01'
+      AND MEMBER_ID IS NOT NULL
+      AND TASK_NAME IS NOT NULL
+    GROUP BY 1, 2, 3, 4
+),
+SUMMARY AS (
+    SELECT
+        TASK_NAME,
+        SUM(RAW_COUNT) AS RAW_EVENT_COUNT,
+        COUNT(*) AS TOTAL_CHANNEL_MEMBER_DAYS,
+        SUM(IFF(CHANNEL_GROUP = 'APP',   1, 0)) AS APP_COUNT,
+        SUM(IFF(CHANNEL_GROUP = 'WEB',   1, 0)) AS WEB_COUNT,
+        SUM(IFF(CHANNEL_GROUP = 'CHAT',  1, 0)) AS CHAT_COUNT,
+        SUM(IFF(CHANNEL_GROUP = 'CALL',  1, 0)) AS CALL_COUNT,
+        SUM(IFF(CHANNEL_GROUP = 'OTHER', 1, 0)) AS OTHER_COUNT
+    FROM CHANNEL_EVENTS
+    GROUP BY TASK_NAME
+)
+SELECT
+    *,
+    ROUND(100.0 * APP_COUNT / TOTAL_CHANNEL_MEMBER_DAYS, 2) AS APP_PCT,
+    ROUND(100.0 * WEB_COUNT / TOTAL_CHANNEL_MEMBER_DAYS, 2) AS WEB_PCT,
+    ROUND(100.0 * CHAT_COUNT / TOTAL_CHANNEL_MEMBER_DAYS, 2) AS CHAT_PCT,
+    ROUND(100.0 * CALL_COUNT / TOTAL_CHANNEL_MEMBER_DAYS, 2) AS CALL_PCT,
+    ROUND(100.0 * OTHER_COUNT / TOTAL_CHANNEL_MEMBER_DAYS, 2) AS OTHER_PCT,
+    ROUND(100.0 * (APP_COUNT + WEB_COUNT)
+          / TOTAL_CHANNEL_MEMBER_DAYS, 2) AS NON_ASSISTED_PCT,
+    ROUND(100.0 * (CHAT_COUNT + CALL_COUNT)
+          / TOTAL_CHANNEL_MEMBER_DAYS, 2) AS ASSISTED_PCT
+FROM SUMMARY
+ORDER BY TOTAL_CHANNEL_MEMBER_DAYS DESC;
+
+----------------------------------------------------------------------
+ILLUSTRATIVE OUTPUT (NOT ACTUAL RESULTS)
+
+Task                         App%   Web%  Chat%  Call%  Other%
+Inquire Transactions           75     15      3      7       0
+Inquire Credit Card Details     5      5     10     80       0
+Inquire Account Information    60     30      2      8       0
+Alert Member of Potential Fraud 0      0      5     95       0
+
+INTERPRETATION AND DECISIONS
+
+- If a fraud alert occurs almost entirely in worker activity, verify
+  whether it is bank-initiated. If so, consider excluding it as a target
+  while retaining past alerts as a candidate feature.
+- If similar inquiry tasks have different channel distributions, check
+  whether they are alternative recording conventions or different needs.
+  Do not merge them based on channel distribution alone.
+- If an important task appears absent from a channel, investigate whether
+  the channel offers the action and whether it is instrumented correctly.
+- Historical channel preference may be useful as a feature, although
+  the final target remains channel-independent.
+
+UPDATE TASK MASTER:
+  Customer Intent, Proposed Task Group, Target Decision, Open Questions.
+
+DENOMINATOR AND CHECKS
+
+TOTAL_CHANNEL_MEMBER_DAYS is the count of distinct member-date-task-
+channel combinations. If a member uses App and Call for the same task
+on the same day, both channels count. Repeats within one channel/day
+count once. RAW_EVENT_COUNT is retained for comparison with earlier
+raw-task profiling; it may differ from Tab 7 because of its population
+join and eligibility rules. Do not mix these two grains.
+
+The five channel counts should sum to TOTAL_CHANNEL_MEMBER_DAYS;
+percentages sum to 100% subject to rounding. Investigate OTHER before
+interpreting the distribution. Assisted does not mean bank-initiated.
+
+======================================================================
+TAB 10 - ACCOUNT-OPENING JOURNEY
+======================================================================
+
+QUESTION
+  What share of each task occurs shortly after any recorded Credit Card
+  account opening? Which tasks deserve lifecycle-related features?
+
+Multiple opening task names can be grouped as a single analytical anchor
+without merging their prediction targets. Validate the exact names and
+confirm they represent completed openings, not applications or inquiries.
+
+SQL
+----------------------------------------------------------------------
+
+WITH TASKS AS (
+    SELECT DISTINCT
+        MEMBER_ID,
+        TASK_DATE::DATE AS TASK_DT,
+        TASK_NAME,
+        IFF(UPPER(TRIM(TASK_NAME)) IN (
+            'OPEN CREDIT CARD',
+            'OPEN CREDIT CARD ACCOUNT',
+            'OPEN A SECURED CARD'
+        ), 1, 0) AS IS_OPENING
+    FROM RAW_TASKS
+    WHERE CRC_FLAG = 1
+      AND TASK_DATE >= '2024-11-01'
+      AND TASK_DATE <  '2026-11-01'
+      AND MEMBER_ID IS NOT NULL
+      AND TASK_NAME IS NOT NULL
+),
+OPEN_EVENTS AS (
+    SELECT DISTINCT MEMBER_ID, TASK_DT AS OPEN_DT
+    FROM TASKS
+    WHERE IS_OPENING = 1
+),
+TASK_OUTCOMES AS (
+    SELECT MEMBER_ID, TASK_DT, TASK_NAME
+    FROM TASKS
+    WHERE TASK_DT >= '2025-11-01'
+      AND IS_OPENING = 0
+),
+MATCHED_TASKS AS (
+    SELECT
+        T.MEMBER_ID,
+        T.TASK_NAME,
+        T.TASK_DT,
+        O.OPEN_DT,
+        DATEDIFF(DAY, O.OPEN_DT, T.TASK_DT) AS DAYS_SINCE_OPEN
+    FROM TASK_OUTCOMES T
+    ASOF JOIN OPEN_EVENTS O
+        MATCH_CONDITION(T.TASK_DT >= O.OPEN_DT)
+        ON T.MEMBER_ID = O.MEMBER_ID
+),
+SUMMARY AS (
+    SELECT
+        TASK_NAME,
+        COUNT(*) AS TOTAL_TASK_MEMBER_DAYS,
+        SUM(IFF(DAYS_SINCE_OPEN = 0, 1, 0)) AS SAME_DAY_COUNT,
+        SUM(IFF(DAYS_SINCE_OPEN = 1, 1, 0)) AS NEXT_DAY_COUNT,
+        SUM(IFF(DAYS_SINCE_OPEN BETWEEN 2 AND 7, 1, 0)) AS AFTER_2_7D_COUNT,
+        SUM(IFF(DAYS_SINCE_OPEN BETWEEN 8 AND 30, 1, 0)) AS AFTER_8_30D_COUNT,
+        SUM(IFF(DAYS_SINCE_OPEN > 30, 1, 0)) AS AFTER_30D_COUNT,
+        SUM(IFF(DAYS_SINCE_OPEN IS NULL, 1, 0)) AS NO_OBSERVED_OPEN_COUNT
+    FROM MATCHED_TASKS
+    GROUP BY TASK_NAME
+)
+SELECT
+    *,
+    ROUND(100.0 * SAME_DAY_COUNT / TOTAL_TASK_MEMBER_DAYS, 2)
+        AS SAME_DAY_PCT,
+    ROUND(100.0 * NEXT_DAY_COUNT / TOTAL_TASK_MEMBER_DAYS, 2)
+        AS NEXT_DAY_PCT,
+    ROUND(100.0 * AFTER_2_7D_COUNT / TOTAL_TASK_MEMBER_DAYS, 2)
+        AS AFTER_2_7D_PCT,
+    ROUND(100.0 * AFTER_8_30D_COUNT / TOTAL_TASK_MEMBER_DAYS, 2)
+        AS AFTER_8_30D_PCT,
+    ROUND(100.0 * AFTER_30D_COUNT / TOTAL_TASK_MEMBER_DAYS, 2)
+        AS AFTER_30D_PCT,
+    ROUND(100.0 * NO_OBSERVED_OPEN_COUNT / TOTAL_TASK_MEMBER_DAYS, 2)
+        AS NO_OBSERVED_OPEN_PCT
+FROM SUMMARY
+ORDER BY NEXT_DAY_PCT DESC;
+
+----------------------------------------------------------------------
+ILLUSTRATIVE OUTPUT (NOT ACTUAL RESULTS)
+
+Task                  Same day  Next day  2-7D  8-30D  >30D  No open
+Activate Card               5%       15%   35%    20%   10%      15%
+Set Initial PIN            10%       20%   30%    10%   10%      20%
+Inquire Transactions        1%        1%    3%     5%   40%      50%
+
+Example: 70% of activation-positive member-days occur 1-30 days after
+an observed opening (15% + 35% + 20%). This suggests recent opening
+is a meaningful candidate feature. It is not the probability of
+activation among recently opened accounts.
+
+DECISIONS
+
+- Prioritize DAYS_SINCE_CC_OPEN, CC_OPENED_LAST_7D/30D, card issuance,
+  delivery and activation status for onboarding-related targets.
+- Investigate product-state features for members with little prior
+  servicing history. Do not exclude them solely based on inactivity.
+- If an opening-related task shows little association, look for other
+  triggers rather than assuming recent opening predicts every task.
+
+UPDATE TASK MASTER:
+  Lifecycle Stage, Customer State, Potential Trigger, Potential Features.
+
+LIMITATIONS AND CHECKS
+
+Each task outcome is matched to its most recent observed opening on or
+before the task day. The six buckets are mutually exclusive and should
+sum to TOTAL_TASK_MEMBER_DAYS. Check that the opening-name filter finds
+records before interpreting the results.
+
+This estimates P(recent opening | task occurred), not
+P(task occurs | recent opening). Tab 12 gives a forward-looking
+association for individual opening task types. The matched opening and
+later task may relate to different cards belonging to the same member.
+Same-day ordering cannot be inferred from dates alone. No observed
+opening does not imply no card ownership. Actual account/card-level
+historical product data is preferable when available.
+
+======================================================================
+TAB 11 - SAME-TASK RECURRENCE
+======================================================================
+
+QUESTION
+  After a member performs Task A, how often does the same task occur
+  again within 1, 7 or 30 days?
+
+WHY THESE WINDOWS?
+
+1 day: immediate repetition, aligned to the next-day target.
+7 days: a simple short-term/weekly activity window.
+30 days: a longer activity window, potentially relevant to billing.
+
+These are starting points, not mandatory feature windows. A high 30-day
+rate alone does not establish a monthly cycle.
+
+Unlike a backward-looking gap analysis restricted to repeaters, the
+query below includes all anchor task-days with complete follow-up,
+including those that do not repeat.
+
+SQL
+----------------------------------------------------------------------
+
+WITH TASKS AS (
+    SELECT DISTINCT
+        MEMBER_ID,
+        TASK_DATE::DATE AS TASK_DT,
+        TASK_NAME
+    FROM RAW_TASKS
+    WHERE CRC_FLAG = 1
+      AND TASK_DATE >= '2025-11-01'
+      AND TASK_DATE <  '2026-11-01'
+      AND MEMBER_ID IS NOT NULL
+      AND TASK_NAME IS NOT NULL
+),
+NEXT_TASK AS (
+    SELECT
+        MEMBER_ID,
+        TASK_NAME,
+        TASK_DT,
+        LEAD(TASK_DT) OVER (
+            PARTITION BY MEMBER_ID, TASK_NAME
+            ORDER BY TASK_DT
+        ) AS NEXT_TASK_DT
+    FROM TASKS
+),
+TASK_GAPS AS (
+    SELECT
+        MEMBER_ID,
+        TASK_NAME,
+        TASK_DT,
+        DATEDIFF(DAY, TASK_DT, NEXT_TASK_DT) AS GAP_DAYS
+    FROM NEXT_TASK
+    -- Last allowed anchor is Oct 1, 2026, with follow-up to Oct 31.
+    WHERE TASK_DT < DATEADD(DAY, -30, '2026-11-01'::DATE)
+),
+SUMMARY AS (
+    SELECT
+        TASK_NAME,
+        COUNT(*) AS TOTAL_ANCHOR_COUNT,
+        SUM(IFF(GAP_DAYS = 1, 1, 0)) AS REPEAT_1D_COUNT,
+        SUM(IFF(GAP_DAYS BETWEEN 1 AND 7, 1, 0)) AS REPEAT_7D_COUNT,
+        SUM(IFF(GAP_DAYS BETWEEN 1 AND 30, 1, 0)) AS REPEAT_30D_COUNT
+    FROM TASK_GAPS
+    GROUP BY TASK_NAME
+)
+SELECT
+    *,
+    ROUND(100.0 * REPEAT_1D_COUNT / TOTAL_ANCHOR_COUNT, 2) AS REPEAT_1D_PCT,
+    ROUND(100.0 * REPEAT_7D_COUNT / TOTAL_ANCHOR_COUNT, 2) AS REPEAT_7D_PCT,
+    ROUND(100.0 * REPEAT_30D_COUNT / TOTAL_ANCHOR_COUNT, 2) AS REPEAT_30D_PCT
+FROM SUMMARY
+ORDER BY REPEAT_7D_PCT DESC;
+
+----------------------------------------------------------------------
+ILLUSTRATIVE OUTPUT (NOT ACTUAL RESULTS)
+
+Task                     Within 1D   Within 7D   Within 30D
+Inquire Transactions          8%          35%          65%
+Make Payment                  1%           5%          60%
+Reset PIN                     2%           5%          10%
+Activate Card               0.5%           1%           3%
+
+Example: among 100 transaction-inquiry anchor member-days, 8 have
+another inquiry the next day, 35 within 7 days (including those 8), and
+65 within 30 days. These are anchor-level rates, not percentages of
+unique people and not restricted to members who repeat.
+
+DECISIONS
+
+- High next-day recurrence: investigate PREVIOUS_DAY_TASK_FLAG.
+- Strong short-term recurrence: investigate DAYS_SINCE_LAST_TASK and
+  TASK_COUNT_LAST_7D, as well as longer-term history.
+- Large increase between 7 and 30 days: investigate longer windows.
+  For payment-like tasks, check actual due dates or billing cycles.
+- Low recurrence: investigate product state and specific triggers;
+  previous occurrence could still predict positively or negatively.
+
+UPDATE TASK MASTER:
+  Task Nature, Potential Features, Open Questions.
+
+CHECKS AND LIMITATIONS
+
+REPEAT_1D_COUNT <= REPEAT_7D_COUNT <= REPEAT_30D_COUNT
+                 <= TOTAL_ANCHOR_COUNT.
+
+All three windows share the same anchor denominator. Same-day repeats
+are intentionally deduplicated. A NULL next-task date counts as no
+observed repeat. Members who generate more task-days contribute more
+anchors; this is not a unique-person recurrence rate. Repeated anchors
+can share a subsequent event. Full source follow-up does not guarantee
+that every member remains eligible or observable for all 30 days.
+
+======================================================================
+TAB 12 - CROSS-TASK RELATIONSHIPS: SAME DAY, NEXT DAY, 7D AND 30D
+======================================================================
+
+QUESTIONS
+
+1. Which different tasks tend to occur together on the same member-day?
+2. If someone performs Task A today, how often do they perform Task B
+   tomorrow?
+3. Does Task B tend to occur later, within 7 or 30 days, even when the
+   next-day relationship is weak?
+
+WHY COMBINE THESE IN ONE QUERY?
+
+All three questions use the same Task A anchor and Task B destination.
+We can compute them together rather than building separate large joins
+for each time window. Keep same-day and future counts separate.
+
+Example: A member performs Inquire Transactions and Account Information
+on Day 0; Reset PIN on Day 1; Dispute on Day 12.
+
+  Inquire Transactions -> Account Information: same-day relationship.
+  Inquire Transactions -> Reset PIN: next-day, 7D and 30D relationship.
+  Inquire Transactions -> Dispute: 30D relationship only.
+
+If Reset PIN also occurred on Day 0, it would count in both the same-day
+and next-day columns. A same-day occurrence must not hide a later event.
+Multiple Task B types may follow the same Task A anchor. These are not
+mutually exclusive probabilities and need not sum to 100% across B.
+
+All available task types are considered in both directions. For 30
+unique tasks, there are up to 30 x 29 = 870 different directed pairs.
+A = B is omitted because Tab 11 handles same-task repetition efficiently.
+Pairs without any observed same-day or future relationship are omitted.
+
+SQL - START WITH A ONE-MONTH ANCHOR PILOT
+----------------------------------------------------------------------
+
+The defaults below use Sep 2026 anchors and sufficient future data.
+If useful and computationally feasible, expand the PARAMS to:
+    ANCHOR_START    = '2025-11-01'
+    ANCHOR_END_EXCL = '2026-10-02'
+Keep DATA_END_EXCL = '2026-11-01'.
+
+The exclusive anchor end must not exceed DATA_END_EXCL minus 30 days.
+The query enforces this even if a later end is supplied. It automatically
+loads the required future observation period for the selected anchors.
+
+WITH PARAMS AS (
+    SELECT
+        '2026-09-01'::DATE AS ANCHOR_START,
+        '2026-10-01'::DATE AS ANCHOR_END_EXCL,
+        '2026-11-01'::DATE AS DATA_END_EXCL
+),
+BOUNDS AS (
+    SELECT
+        ANCHOR_START,
+        LEAST(ANCHOR_END_EXCL, DATEADD(DAY, -30, DATA_END_EXCL))
+            AS EFFECTIVE_ANCHOR_END,
+        DATA_END_EXCL
+    FROM PARAMS
+),
+TASKS AS (
+    SELECT DISTINCT
+        R.MEMBER_ID,
+        R.TASK_DATE::DATE AS TASK_DT,
+        R.TASK_NAME
+    FROM RAW_TASKS R
+    CROSS JOIN BOUNDS P
+    WHERE R.CRC_FLAG = 1
+      AND R.TASK_DATE >= P.ANCHOR_START
+      AND R.TASK_DATE < LEAST(
+          P.DATA_END_EXCL,
+          DATEADD(DAY, 30, P.EFFECTIVE_ANCHOR_END)
+      )
+      AND R.MEMBER_ID IS NOT NULL
+      AND R.TASK_NAME IS NOT NULL
+),
+ANCHORS AS (
+    SELECT T.MEMBER_ID, T.TASK_DT, T.TASK_NAME
+    FROM TASKS T
+    CROSS JOIN BOUNDS P
+    WHERE T.TASK_DT < P.EFFECTIVE_ANCHOR_END
+),
+ANCHOR_COUNTS AS (
+    SELECT TASK_NAME, COUNT(*) AS ANCHOR_COUNT
+    FROM ANCHORS
+    GROUP BY TASK_NAME
+),
+ACTIVE_DAYS AS (
+    SELECT DISTINCT MEMBER_ID, TASK_DT AS ANCHOR_DT
+    FROM ANCHORS
+),
+TOTAL_ACTIVE AS (
+    SELECT COUNT(*) AS ACTIVE_DAY_COUNT
+    FROM ACTIVE_DAYS
+),
+-- Join once per active member-day, rather than once per Task A.
+-- Collapse repeated B events before expanding to individual A tasks.
+B_PER_ANCHOR AS (
+    SELECT
+        D.MEMBER_ID,
+        D.ANCHOR_DT,
+        B.TASK_NAME AS TASK_B,
+        MAX(IFF(B.TASK_DT = D.ANCHOR_DT, 1, 0)) AS SAME_DAY_FLAG,
+        MIN(IFF(B.TASK_DT > D.ANCHOR_DT,
+                DATEDIFF(DAY, D.ANCHOR_DT, B.TASK_DT), NULL))
+            AS FIRST_FUTURE_GAP
+    FROM ACTIVE_DAYS D
+    INNER JOIN TASKS B
+        ON D.MEMBER_ID = B.MEMBER_ID
+       AND B.TASK_DT BETWEEN D.ANCHOR_DT
+                         AND DATEADD(DAY, 30, D.ANCHOR_DT)
+    GROUP BY D.MEMBER_ID, D.ANCHOR_DT, B.TASK_NAME
+),
+-- Reference: any observed CC task on the anchor day, not just Task A.
+REFERENCE_COUNTS AS (
+    SELECT
+        TASK_B,
+        SUM(IFF(FIRST_FUTURE_GAP = 1, 1, 0)) AS REF_1D_COUNT,
+        SUM(IFF(FIRST_FUTURE_GAP BETWEEN 1 AND 30, 1, 0)) AS REF_30D_COUNT
+    FROM B_PER_ANCHOR
+    GROUP BY TASK_B
+),
+PAIR_COUNTS AS (
+    SELECT
+        A.TASK_NAME AS TASK_A,
+        B.TASK_B,
+        SUM(B.SAME_DAY_FLAG) AS SAME_DAY_COUNT,
+        SUM(IFF(B.FIRST_FUTURE_GAP = 1, 1, 0)) AS NEXT_DAY_COUNT,
+        SUM(IFF(B.FIRST_FUTURE_GAP BETWEEN 1 AND 7, 1, 0)) AS WITHIN_7D_COUNT,
+        SUM(IFF(B.FIRST_FUTURE_GAP BETWEEN 1 AND 30, 1, 0)) AS WITHIN_30D_COUNT
+    FROM ANCHORS A
+    INNER JOIN B_PER_ANCHOR B
+        ON A.MEMBER_ID = B.MEMBER_ID
+       AND A.TASK_DT = B.ANCHOR_DT
+       AND A.TASK_NAME <> B.TASK_B
+    GROUP BY A.TASK_NAME, B.TASK_B
+),
+RATES AS (
+    SELECT
+        P.TASK_A,
+        P.TASK_B,
+        A.ANCHOR_COUNT AS TASK_A_COUNT,
+        B.ANCHOR_COUNT AS TASK_B_COUNT,
+        P.SAME_DAY_COUNT,
+        P.NEXT_DAY_COUNT,
+        P.WITHIN_7D_COUNT,
+        P.WITHIN_30D_COUNT,
+        1.0 * P.SAME_DAY_COUNT / NULLIF(A.ANCHOR_COUNT, 0)
+            AS SAME_DAY_RATE_A,
+        1.0 * P.SAME_DAY_COUNT / NULLIF(B.ANCHOR_COUNT, 0)
+            AS SAME_DAY_RATE_B,
+        1.0 * P.NEXT_DAY_COUNT / NULLIF(A.ANCHOR_COUNT, 0)
+            AS NEXT_DAY_RATE,
+        1.0 * P.WITHIN_7D_COUNT / NULLIF(A.ANCHOR_COUNT, 0)
+            AS WITHIN_7D_RATE,
+        1.0 * P.WITHIN_30D_COUNT / NULLIF(A.ANCHOR_COUNT, 0)
+            AS WITHIN_30D_RATE,
+        X.ACTIVE_DAY_COUNT AS REFERENCE_ACTIVE_DAYS,
+        1.0 * R.REF_1D_COUNT / NULLIF(X.ACTIVE_DAY_COUNT, 0)
+            AS REFERENCE_1D_RATE,
+        1.0 * R.REF_30D_COUNT / NULLIF(X.ACTIVE_DAY_COUNT, 0)
+            AS REFERENCE_30D_RATE
+    FROM PAIR_COUNTS P
+    INNER JOIN ANCHOR_COUNTS A ON P.TASK_A = A.TASK_NAME
+    LEFT JOIN ANCHOR_COUNTS B ON P.TASK_B = B.TASK_NAME
+    INNER JOIN REFERENCE_COUNTS R ON P.TASK_B = R.TASK_B
+    CROSS JOIN TOTAL_ACTIVE X
+)
+SELECT
+    TASK_A, TASK_B,
+    TASK_A_COUNT, TASK_B_COUNT,
+    SAME_DAY_COUNT, NEXT_DAY_COUNT, WITHIN_7D_COUNT, WITHIN_30D_COUNT,
+    ROUND(100.0 * SAME_DAY_RATE_A, 4) AS SAME_DAY_PCT_OF_A,
+    ROUND(100.0 * SAME_DAY_RATE_B, 4) AS SAME_DAY_PCT_OF_B,
+    ROUND(100.0 * NEXT_DAY_RATE, 4) AS NEXT_DAY_PCT,
+    ROUND(100.0 * WITHIN_7D_RATE, 4) AS WITHIN_7D_PCT,
+    ROUND(100.0 * WITHIN_30D_RATE, 4) AS WITHIN_30D_PCT,
+    REFERENCE_ACTIVE_DAYS,
+    ROUND(100.0 * REFERENCE_1D_RATE, 4) AS REFERENCE_1D_PCT,
+    ROUND(100.0 * REFERENCE_30D_RATE, 4) AS REFERENCE_30D_PCT,
+    ROUND(NEXT_DAY_RATE / NULLIF(REFERENCE_1D_RATE, 0), 2) AS NEXT_DAY_LIFT,
+    ROUND(WITHIN_30D_RATE / NULLIF(REFERENCE_30D_RATE, 0), 2) AS WITHIN_30D_LIFT
+FROM RATES
+ORDER BY TASK_B, NEXT_DAY_LIFT DESC NULLS LAST, NEXT_DAY_COUNT DESC;
+
+----------------------------------------------------------------------
+ILLUSTRATIVE OUTPUT (NOT ACTUAL RESULTS)
+
+Task A                   Task B               A count   Same  1D   7D  30D
+Inquire CC Details       Account Info          10,000   60%   1%   5%  12%
+Open Credit Card         Activate Card         10,000    5%  12%  42%  70%
+Open Secured Card        Activate Card          4,000    4%  10%  35%  65%
+Inquire Transactions     Dispute Transaction  100,000    3%   2%   4%   8%
+Fraud Alert              Block Card              2,000   25%   6%  10%  14%
+
+Example reference rates and lift (hypothetical):
+
+Task A                   Task B          Next-day %  Ref 1D %  Lift 1D
+Open Credit Card         Activate Card         12.0       0.5      24x
+Inquire Transactions     Dispute                2.0       0.5       4x
+Fraud Alert              Block Card             6.0       0.2      30x
+
+HOW TO READ THE OUTPUT
+
+A. SAME-DAY OVERLAP - primarily supports target understanding.
+
+Suppose 60% of Inquire CC Details days also contain Account Info, but
+only 15% of Account Info days contain Inquire CC Details.
+The relationship is asymmetric because the task volumes differ.
+Investigate whether these tasks represent duplicate recording, related
+needs, or multiple steps in an assisted interaction.
+
+Decision: shortlist possible combinations for business validation.
+Do not merge tasks merely because they occur together. Low overlap
+also does not rule out equivalent needs recorded in different channels.
+If tasks are confirmed equivalent, construct the combined binary label
+using OR and deduplicate member-date-target group.
+
+B. NEXT-DAY RELATIONSHIPS - supports previous-day features.
+
+Suppose 12% of opening anchor days have activation the next day,
+compared with 0.5% of all active anchor days. This is 24x lift relative
+to that reference group, suggesting recent opening as a feature.
+
+Decision: consider OPEN_CC_PREVIOUS_DAY, DAYS_SINCE_CC_OPEN, and actual
+point-in-time issuance/delivery status. Check support counts and validate
+on representative held-out member-days before claiming predictiveness.
+
+C. LONGER-WINDOW RELATIONSHIPS - supports delayed journey features.
+
+Suppose activation follows opening on 12% of anchor days within one
+day, 42% within seven days and 70% within 30 days. A previous-day-only
+opening flag may miss customers later in the onboarding journey.
+
+Decision: investigate DAYS_SINCE_OPEN, OPENED_LAST_7D/30D and product
+state. For less common task pairs, look at WITHIN_30D_LIFT and counts to
+avoid prioritizing associations that simply reflect popular tasks.
+A high 30-day rate does not mean the next-day probability is high.
+
+D. FRAUD OR OTHER BANK-INITIATED ACTIVITIES
+
+A past bank alert could precede a customer dispute or card block. It may
+be valuable as a historical feature even if it is not a prediction target.
+Same-day alerts cannot be treated as preceding customer actions without
+reliable timestamps and data availability information.
+
+UPDATE TASK MASTER:
+  Proposed Task Group, Target Decision, Potential Trigger,
+  Potential Features, Open Questions.
+
+DENOMINATORS AND CHECKS
+
+- Every rate except SAME_DAY_PCT_OF_B and the reference rates uses
+  TASK_A_COUNT, the number of distinct A-positive member-days.
+- SAME_DAY_PCT_OF_B uses B-positive member-days in the same anchor
+  period. The same-day count for A->B equals B->A when both exist.
+- If B occurs only in future follow-up and not as an anchor, its anchor
+  count and SAME_DAY_PCT_OF_B are NULL (not zero or 100%).
+- NEXT_DAY_COUNT <= WITHIN_7D_COUNT <= WITHIN_30D_COUNT <= TASK_A_COUNT.
+  SAME_DAY_COUNT is separate and can overlap future counts.
+- Each future window counts a destination task at most once per anchor,
+  even if the member repeats that task on many subsequent days.
+- The reference is P(B in the window | any CC task on the anchor day).
+  It is not the full banking-population prevalence or a matched no-A
+  control group. It includes A anchors. Lift is a descriptive comparison,
+  not a causal effect or proof of incremental model value.
+- A rare relationship with high lift but very small support may be
+  unstable. Consider volumes and performance across dates/segments.
+- Same-day relationships have no proven order; future relationships do
+  not establish causation or that B is the immediate next task.
+- A pilot month can be unrepresentative. Extend selectively if a finding
+  matters, rather than automatically running every possible analysis.
+
+PERFORMANCE NOTE
+
+The 30-day range join can create a large intermediate result, especially
+for members with frequent activity. The query reduces duplication by
+joining at active member-day grain and aggregating B before adding A.
+It does not guarantee a fast execution. Start with one month, or one
+week if needed, retaining the full 30-day follow-up. Only expand if the
+findings justify it. If the range join remains costly, limit the run to
+selected anchor/destination pairs or use a shorter horizon; do not
+silently compare different follow-up windows or denominators.
+
+======================================================================
+OPTIONAL - OVERALL SAME-DAY TASK BREADTH
+======================================================================
+
+QUESTION
+  Among member-days with any CC task, how often are there 1, 2, 3 or
+  more distinct tasks? This helps us understand multilabel complexity
+  and the limitations of recommending a fixed number of tasks.
+
+This is cheap relative to the relationship query. Run once if not already
+available from label profiling. It does not measure overall activity
+prevalence because all-zero member-days are absent.
+
+WITH MEMBER_DAYS AS (
+    SELECT
+        MEMBER_ID,
+        TASK_DATE::DATE AS TASK_DT,
+        COUNT(DISTINCT TASK_NAME) AS DISTINCT_TASKS
+    FROM RAW_TASKS
+    WHERE CRC_FLAG = 1
+      AND TASK_DATE >= '2025-11-01'
+      AND TASK_DATE <  '2026-11-01'
+      AND MEMBER_ID IS NOT NULL
+      AND TASK_NAME IS NOT NULL
+    GROUP BY 1, 2
+),
+BUCKETS AS (
+    SELECT
+        LEAST(DISTINCT_TASKS, 6) AS TASK_COUNT_BUCKET,
+        COUNT(*) AS MEMBER_DAY_COUNT
+    FROM MEMBER_DAYS
+    GROUP BY 1
+)
+SELECT
+    IFF(TASK_COUNT_BUCKET = 6, '6+', TASK_COUNT_BUCKET::VARCHAR)
+        AS DISTINCT_TASKS,
+    MEMBER_DAY_COUNT,
+    ROUND(100.0 * MEMBER_DAY_COUNT / SUM(MEMBER_DAY_COUNT) OVER (), 2)
+        AS PCT_OF_ACTIVE_MEMBER_DAYS
+FROM BUCKETS
+ORDER BY TASK_COUNT_BUCKET;
+
+If many active member-days contain more than one distinct task, this
+reinforces multilabel modeling. If some contain more than 5, Top-5
+predictions cannot recover all actual labels for those days even under
+perfect ranking. Repeat this metric using approved target groups and
+the representative evaluation population later. Do not use raw task
+breadth alone to determine how many recommendations to deliver.
+
+======================================================================
+HOW TO USE RESULTS WITHOUT OVER-ANALYZING
+======================================================================
+
+1. Complete the initial task mapping using business understanding.
+2. Run channel distribution and review uncertain task definitions.
+3. Run opening and recurrence queries; shortlist useful feature families.
+4. Pilot the cross-task query. Review same-day overlap only for likely
+   target-grouping candidates and forward relationships with meaningful
+   support/lift. Sort or filter by Task B in Excel.
+5. Update the Task Master only when a finding changes a decision or
+   creates a specific candidate feature or data question.
+6. Consolidate feature candidates and check point-in-time availability.
+7. Build the initial model; let model experiments guide further EDA.
+
+EXAMPLE OF FINDING -> DECISION -> FEATURE REQUIREMENT
+
+Finding:      Card activation often follows a recent account opening.
+Decision:     Prioritize lifecycle data for activation prediction.
+Feature:      Days since actual issuance; activation status as of cutoff.
+Data check:   Historical product records and daily data availability.
+Validation:   Compare baseline with/without lifecycle feature family.
+
+Finding:      Two inquiries often occur together on the same day.
+Decision:     Review business definitions and channel recording rules.
+Target:       Combine only if equivalent and downstream detail unneeded.
+Validation:   Recompute distinct positive member-days under approved map.
+
+Finding:      A fraud alert precedes a later card-blocking task.
+Decision:     Investigate past alerts as a predictor, not necessarily a target.
+Feature:      Prior alert indicator; days since last alert.
+Data check:   Alert time and historical availability before scoring.
+
+Finding:      Transaction inquiries repeat frequently within seven days.
+Decision:     Prioritize recency/frequency features for inquiry prediction.
+Feature:      Previous-day flag, days since last inquiry, 7D/30D counts.
+Validation:   Test on the same chronological validation set.
+
+STOPPING RULE
+
+Do not undertake exhaustive clustering, sequence mining or every possible
+window merely to complete EDA. If these analyses do not change the target
+list or feature requirements, move to dataset construction and modeling.
+
+Use development-period data for discovery. If part of the example date
+range is reserved as final out-of-time test data, move analysis cutoffs
+and follow-up windows earlier; do not use final test outcomes to decide
+features or target grouping. In production, all candidate features must
+be observable before the prediction cutoff, including source latency.
+Future transitions and recurrence outcomes are descriptive analysis
+results, not features that can be inserted into a historical row.
+
+All task names, example outputs and candidate features above are
+illustrative or provisional. No actual query results are claimed.
+
+======================================================================
+END
+======================================================================
