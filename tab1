@@ -1,0 +1,228 @@
+First, let's check the **snapshot dates, day of the week, refresh frequency and population counts** for both tables.
+
+### **Query 1 — Check refresh pattern of both tables**
+
+```
+WITH BASE AS (
+    SELECT
+        'DEMOGRAPHICS' AS TABLE_NAME,
+        SNAPSHOT_DATE::DATE AS POP_DATE,
+        COUNT(*) AS TOTAL_ROWS,
+        COUNT(DISTINCT MEMBER_ID) AS UNIQUE_MEMBERS
+    FROM DEMOGRAPHICS
+    GROUP BY 1, 2
+
+    UNION ALL
+
+    SELECT
+        'PROD_MEMBERS' AS TABLE_NAME,
+        SNAPSHOT_DATE::DATE AS POP_DATE,
+        COUNT(*) AS TOTAL_ROWS,
+        COUNT(DISTINCT MEMBER_ID) AS UNIQUE_MEMBERS
+    FROM PROD_MEMBERS
+    GROUP BY 1, 2
+)
+
+SELECT
+    TABLE_NAME,
+    POP_DATE,
+    DAYNAME(POP_DATE) AS DAY_OF_WEEK,
+    DATEDIFF(
+        DAY,
+        LAG(POP_DATE) OVER (
+            PARTITION BY TABLE_NAME
+            ORDER BY POP_DATE
+        ),
+        POP_DATE
+    ) AS DAYS_SINCE_LAST_REFRESH,
+    TOTAL_ROWS,
+    UNIQUE_MEMBERS
+FROM BASE
+ORDER BY TABLE_NAME, POP_DATE DESC;
+```
+
+Replace `SNAPSHOT_DATE` with the respective date column in each table.
+
+**Expected output (illustrative):**
+
+| TABLE_NAME   | POP_DATE  | DAY_OF_WEEK | DAYS_SINCE_LAST_REFRESH | TOTAL_ROWS | UNIQUE_MEMBERS |
+| ------------ | --------- | ----------- | ----------------------- | ---------- | -------------- |
+| DEMOGRAPHICS | 29-Oct-26 | Thu         | 7                       | 10M        | 10M            |
+| DEMOGRAPHICS | 22-Oct-26 | Thu         | 7                       | 10M        | 10M            |
+| DEMOGRAPHICS | 15-Oct-26 | Thu         | 7                       | 10M        | 10M            |
+| PROD_MEMBERS | 30-Oct-26 | Fri         | 7                       | 9.8M       | 9.8M           |
+| PROD_MEMBERS | 23-Oct-26 | Fri         | 7                       | 9.8M       | 9.8M           |
+| PROD_MEMBERS | 16-Oct-26 | Fri         | 7                       | 9.8M       | 9.8M           |
+
+### **Query 2 — Summarize the refresh pattern**
+
+If you don't want to inspect hundreds of dates manually, run this as well.
+
+```
+WITH BASE AS (
+    SELECT DISTINCT
+        'DEMOGRAPHICS' AS TABLE_NAME,
+        SNAPSHOT_DATE::DATE AS POP_DATE
+    FROM DEMOGRAPHICS
+
+    UNION ALL
+
+    SELECT DISTINCT
+        'PROD_MEMBERS' AS TABLE_NAME,
+        SNAPSHOT_DATE::DATE AS POP_DATE
+    FROM PROD_MEMBERS
+)
+
+SELECT
+    TABLE_NAME,
+    DAYNAME(POP_DATE) AS DAY_OF_WEEK,
+    COUNT(*) AS NUM_SNAPSHOTS,
+    MIN(POP_DATE) AS FIRST_SNAPSHOT,
+    MAX(POP_DATE) AS LAST_SNAPSHOT
+FROM BASE
+GROUP BY 1, 2
+ORDER BY 1, 3 DESC;
+```
+
+**Expected output:**
+
+| TABLE_NAME   | DAY_OF_WEEK | NUM_SNAPSHOTS |
+| ------------ | ----------- | ------------- |
+| DEMOGRAPHICS | Thu         | 102           |
+| DEMOGRAPHICS | Wed         | 2             |
+| PROD_MEMBERS | Fri         | 101           |
+| PROD_MEMBERS | Thu         | 3             |
+
+### **What we want to establish**
+
+- Whether both tables consistently have weekly snapshots.
+- Whether the one-day gap is consistent.
+- Whether snapshots fall on weekdays or weekends.
+- Whether there are exceptions due to holidays.
+- Whether any weeks have missing snapshots.
+- Whether both tables are at member-level grain.
+
+**One caveat:** These queries establish the historical snapshot dates, not necessarily when the data actually became available in Snowflake. We will need to verify that separately to prevent temporal leakage.
+Date	What it tells us
+Snapshot date	The date as of which the member information is valid
+Batch date	When the data was processed or loaded, depending on its definition
+Batch timestamp	When the batch was processed, if available
+
+For example, a Friday population snapshot might only become available on Saturday or Monday. We cannot use that information for Friday scoring if it was not available then.
+
+Before deciding our sampling approach, I would run the following four queries.
+Query 1 — Check available date columns
+DESC TABLE DEMOGRAPHICS;
+
+DESC TABLE PROD_MEMBERS;
+
+
+Identify the snapshot date, batch date and any load or ingestion timestamp columns.
+Query 2 — Check snapshot refresh frequency
+WITH BASE AS (
+    SELECT DISTINCT
+        'DEMOGRAPHICS' AS TABLE_NAME,
+        SNAPSHOT_DATE::DATE AS POP_DATE
+    FROM DEMOGRAPHICS
+
+    UNION ALL
+
+    SELECT DISTINCT
+        'PROD_MEMBERS' AS TABLE_NAME,
+        SNAPSHOT_DATE::DATE AS POP_DATE
+    FROM PROD_MEMBERS
+)
+
+SELECT
+    TABLE_NAME,
+    POP_DATE,
+    DAYNAME(POP_DATE) AS DAY_OF_WEEK,
+    DATEDIFF(
+        DAY,
+        LAG(POP_DATE) OVER (
+            PARTITION BY TABLE_NAME
+            ORDER BY POP_DATE
+        ),
+        POP_DATE
+    ) AS REFRESH_GAP
+FROM BASE
+ORDER BY TABLE_NAME, POP_DATE DESC;
+
+
+This tells us whether the snapshots are consistently weekly and identifies any missing weeks or irregularities.
+Query 3 — Check snapshot date vs batch date
+WITH BASE AS (
+    SELECT
+        'DEMOGRAPHICS' AS TABLE_NAME,
+        SNAPSHOT_DATE::DATE AS POP_DATE,
+        BATCH_DATE::DATE AS BATCH_DATE,
+        COUNT(*) AS ROW_COUNT,
+        COUNT(DISTINCT MEMBER_ID) AS MEMBER_COUNT
+    FROM DEMOGRAPHICS
+    GROUP BY 1, 2, 3
+
+    UNION ALL
+
+    SELECT
+        'PROD_MEMBERS' AS TABLE_NAME,
+        SNAPSHOT_DATE::DATE AS POP_DATE,
+        BATCH_DATE::DATE AS BATCH_DATE,
+        COUNT(*) AS ROW_COUNT,
+        COUNT(DISTINCT MEMBER_ID) AS MEMBER_COUNT
+    FROM PROD_MEMBERS
+    GROUP BY 1, 2, 3
+)
+
+SELECT
+    *,
+    DAYNAME(POP_DATE) AS SNAPSHOT_DAY,
+    DAYNAME(BATCH_DATE) AS BATCH_DAY,
+    DATEDIFF(
+        DAY, POP_DATE, BATCH_DATE
+    ) AS BATCH_DELAY
+FROM BASE
+ORDER BY TABLE_NAME, POP_DATE DESC, BATCH_DATE;
+
+
+Illustrative output:
+Table	Snapshot date	Snapshot day	Batch date	Batch day	Delay
+DEMOGRAPHICS	29-Oct	Thu	30-Oct	Fri	1
+PROD_MEMBERS	30-Oct	Fri	31-Oct	Sat	1
+DEMOGRAPHICS	22-Oct	Thu	23-Oct	Fri	1
+PROD_MEMBERS	23-Oct	Fri	24-Oct	Sat	1
+
+This also helps identify whether the same snapshot is loaded across multiple batches.
+Query 4 — Check alignment between both tables
+Since you mentioned that there is a one-day gap between the two tables, let's verify whether that is consistently true throughout history.
+WITH DEMO AS (
+    SELECT DISTINCT
+        SNAPSHOT_DATE::DATE AS DEMO_DATE
+    FROM DEMOGRAPHICS
+),
+
+PROD AS (
+    SELECT DISTINCT
+        SNAPSHOT_DATE::DATE AS PROD_DATE
+    FROM PROD_MEMBERS
+)
+
+SELECT
+    D.DEMO_DATE,
+    P.PROD_DATE,
+    DAYNAME(D.DEMO_DATE) AS DEMO_DAY,
+    DAYNAME(P.PROD_DATE) AS PROD_DAY,
+    DATEDIFF(
+        DAY, D.DEMO_DATE, P.PROD_DATE
+    ) AS DATE_GAP,
+    CASE
+        WHEN D.DEMO_DATE IS NULL THEN 'MISSING DEMO'
+        WHEN P.PROD_DATE IS NULL THEN 'MISSING PROD'
+        ELSE 'MATCHED'
+    END AS MATCH_STATUS
+FROM DEMO D
+FULL OUTER JOIN PROD P
+    ON P.PROD_DATE = DATEADD(DAY, 1, D.DEMO_DATE)
+ORDER BY COALESCE(P.PROD_DATE, D.DEMO_DATE) DESC;
+
+
+This will flag all exceptions to the expected one-day alignment.
