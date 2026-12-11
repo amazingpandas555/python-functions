@@ -1,0 +1,486 @@
+====================================================================
+CREDIT CARD MODELING POPULATION - TASK MAPPING AND COVERAGE ANALYSIS
+====================================================================
+
+1. CURRENT STATUS AND OBJECTIVE
+------------------------------
+
+We have constructed CC_BASE_POP using weekly historical snapshots:
+
+- DEMOGRAPHICS: Friday snapshot, active member filter.
+- MEMBER_FEATURES: Saturday snapshot, NBR_CARDS > 0.
+- Join on MEMBER_ID and Friday date + 1 day = Saturday date.
+- POP_DATE represents the Saturday snapshot date.
+- Historical period: October 2025 to November 2026.
+- Approximately 61 weekly snapshots and 320 million member-week rows.
+- Approximately 5.3 million eligible members in a recent snapshot.
+
+The population contains active members who hold at least one credit
+card account according to the applicable weekly snapshot.
+
+The objective is to predict whether an eligible member will perform a
+selected credit card task on the next calendar day, while preserving
+individual task labels for future task-level prediction.
+
+Before building train, validation and test datasets, we need to check
+which historical tasks can be captured by our current population.
+
+IMPORTANT: Weekly population refresh does not mean that prediction is
+weekly. We can predict every day using the latest available weekly
+population. AS_OF_DATE is the prediction reference date; TASK_DATE is
+the next-day outcome date; POP_DATE is the population snapshot date.
+
+
+====================================================================
+2. THREE IMPLEMENTATION STEPS (SNOWFLAKE SQL)
+====================================================================
+
+PRE-CHECKS
+----------
+
+Confirm that CC_BASE_POP is unique at MEMBER_ID + POP_DATE level.
+
+SELECT MEMBER_ID, POP_DATE, COUNT(*) AS CNT
+FROM CC_BASE_POP
+GROUP BY 1, 2
+HAVING COUNT(*) > 1;
+
+Expected: zero rows. Also verify non-null keys and weekly completeness.
+
+WITH DATES AS (
+    SELECT DISTINCT POP_DATE::DATE AS POP_DATE
+    FROM CC_BASE_POP
+)
+SELECT
+    POP_DATE,
+    DAYNAME(POP_DATE) AS DAY_NAME,
+    DATEDIFF(DAY, LAG(POP_DATE) OVER (ORDER BY POP_DATE),
+             POP_DATE) AS DAYS_SINCE_PREVIOUS
+FROM DATES
+ORDER BY POP_DATE;
+
+Expected: Saturday snapshots, with a seven-day gap (except the first
+row, which has no preceding snapshot). Investigate any exceptions.
+
+The examples and SQL below assume Saturday snapshots are available
+before the Saturday prediction cutoff. Confirm actual batch completion
+and source availability. If they are available later, map observation
+dates to the latest actually available snapshot instead.
+
+
+STEP 1 - PREPARE RAW_TASKS AND MAP TASK DATES TO POPULATION DATES
+---------------------------------------------------------------
+
+What we do:
+- Filter credit card tasks using CRC_FLAG = 1.
+- AS_OF_DATE = TASK_DATE minus one day.
+- POP_DATE = most recent Saturday on or before AS_OF_DATE.
+
+Why:
+The task table tells us when a positive event happened. Subtracting
+one day gives the date when we would have predicted that event.
+Mapping to the preceding Saturday identifies the population that
+would have been available at prediction time.
+
+Example (November 2026):
+
+MEMBER_ID | TASK_DATE | AS_OF_DATE | POP_DATE   | TASK_NAME
+A         | 2026-11-17| 2026-11-16 | 2026-11-14 | Balance Inquiry
+B         | 2026-11-18| 2026-11-17 | 2026-11-14 | Activation
+C         | 2026-11-19| 2026-11-18 | 2026-11-14 | Set PIN
+D         | 2026-11-21| 2026-11-20 | 2026-11-14 | Payment
+A         | 2026-11-22| 2026-11-21 | 2026-11-21 | Payment
+
+Notice the Saturday boundary: a task on Saturday 21 November must
+be predicted on Friday 20 November, using the 14 November snapshot.
+A task on Sunday 22 November can use the 21 November snapshot,
+assuming it was available by the Saturday cutoff.
+
+SQL:
+
+-- Set these to the verified, fully observed target-date range.
+-- Illustrative only; confirm that RAW_TASKS covers this entire period.
+SET TARGET_START_DATE = '2025-11-01';
+SET TARGET_END_DATE   = '2026-10-31';
+
+CREATE OR REPLACE TABLE CC_TASKS_MAPPED AS
+WITH BASE AS (
+    SELECT DISTINCT
+        MEMBER_ID,
+        TASK_DATE::DATE AS TASK_DATE,
+        TASK_NAME,
+        DATEADD(DAY, -1, TASK_DATE::DATE) AS AS_OF_DATE
+    FROM RAW_TASKS
+    WHERE CRC_FLAG = 1
+      AND TASK_DATE >= TO_DATE($TARGET_START_DATE)
+      AND TASK_DATE < DATEADD(DAY, 1, TO_DATE($TARGET_END_DATE))
+      AND MEMBER_ID IS NOT NULL
+      AND TASK_NAME IS NOT NULL
+      -- Apply approved task exclusions / mapping if available.
+)
+SELECT
+    *,
+    DATEADD(
+        DAY,
+        -MOD(DAYOFWEEKISO(AS_OF_DATE) + 1, 7),
+        AS_OF_DATE
+    ) AS POP_DATE
+FROM BASE;
+
+DAYOFWEEKISO is used so that the calculation is independent of the
+Snowflake WEEK_START session setting. The SELECT DISTINCT removes
+repeated occurrences of the same task for a member on the same day.
+If tasks are renamed or combined, standardize names before deduplication.
+
+Validation:
+
+SELECT
+    MIN(TASK_DATE) AS FIRST_TASK_DATE,
+    MAX(TASK_DATE) AS LAST_TASK_DATE,
+    MIN(POP_DATE) AS FIRST_POP_DATE,
+    MAX(POP_DATE) AS LAST_POP_DATE,
+    COUNT(*) AS TASK_MEMBER_DAYS,
+    COUNT_IF(DAYOFWEEKISO(POP_DATE) <> 6) AS INVALID_POP_DAY,
+    COUNT_IF(DATEDIFF(DAY, POP_DATE, AS_OF_DATE)
+             NOT BETWEEN 0 AND 6) AS INVALID_SNAPSHOT_GAP,
+    COUNT_IF(DATEDIFF(DAY, AS_OF_DATE, TASK_DATE) <> 1)
+        AS INVALID_TARGET_GAP
+FROM CC_TASKS_MAPPED;
+
+Check that all mapped population dates exist before interpreting
+unmatched members as ineligible:
+
+SELECT T.POP_DATE, COUNT(*) AS TASK_MEMBER_DAYS
+FROM CC_TASKS_MAPPED T
+LEFT JOIN (
+    SELECT DISTINCT POP_DATE::DATE AS POP_DATE FROM CC_BASE_POP
+) P ON T.POP_DATE = P.POP_DATE
+WHERE P.POP_DATE IS NULL
+GROUP BY 1
+ORDER BY 1;
+
+Expected: zero rows. If there are missing dates, investigate snapshot
+availability or adjust the modeling date range before continuing.
+
+Note: 14 months of population snapshots does not automatically mean
+14 months of usable targets. Confirm RAW_TASKS coverage, availability
+of the first required snapshot, and completeness of the last target day.
+Exclude dates with incomplete task reporting rather than treating them
+as negative outcomes. Use consistent business-calendar time zones.
+
+
+STEP 2 - JOIN TASKS TO THE WEEKLY BASE POPULATION
+------------------------------------------------
+
+What we do:
+Use CC_TASKS_MAPPED as the driving table and LEFT JOIN CC_BASE_POP
+using MEMBER_ID and POP_DATE. Create an eligibility flag.
+
+Why a LEFT JOIN instead of an INNER JOIN at this stage?
+An INNER JOIN would discard unmatched tasks immediately. A LEFT JOIN
+allows us to measure how many tasks are excluded by the current
+population definition before deciding which records enter modeling.
+
+SQL:
+
+CREATE OR REPLACE TABLE CC_TASKS_ELIGIBILITY AS
+SELECT
+    T.*,
+    CASE WHEN P.MEMBER_ID IS NOT NULL THEN 1 ELSE 0 END
+        AS ELIGIBLE_FLAG
+FROM CC_TASKS_MAPPED T
+LEFT JOIN CC_BASE_POP P
+    ON T.MEMBER_ID = P.MEMBER_ID
+   AND T.POP_DATE = P.POP_DATE;
+
+Example:
+
+MEMBER_ID | TASK_DATE | AS_OF_DATE | POP_DATE   | ELIGIBLE_FLAG
+A         | 2026-11-17| 2026-11-16 | 2026-11-14 | 1
+B         | 2026-11-18| 2026-11-17 | 2026-11-14 | 0
+C         | 2026-11-19| 2026-11-18 | 2026-11-14 | 1
+D         | 2026-11-21| 2026-11-20 | 2026-11-14 | 1
+A         | 2026-11-22| 2026-11-21 | 2026-11-21 | 1
+
+ELIGIBLE_FLAG = 1: member was present in the applicable eligible
+population snapshot.
+ELIGIBLE_FLAG = 0: member was not found in that snapshot. This is
+not proof that the member had no card on the actual observation day.
+
+Validation:
+
+SELECT
+    (SELECT COUNT(*) FROM CC_TASKS_MAPPED) AS MAPPED_ROWS,
+    COUNT(*) AS JOINED_ROWS,
+    COUNT_IF(ELIGIBLE_FLAG = 1) AS ELIGIBLE_ROWS,
+    COUNT_IF(ELIGIBLE_FLAG = 0) AS EXCLUDED_ROWS
+FROM CC_TASKS_ELIGIBILITY;
+
+Expected: MAPPED_ROWS = JOINED_ROWS. If JOINED_ROWS is higher, check
+for duplicate population keys before proceeding.
+
+
+STEP 3 - MEASURE TASK-LEVEL POPULATION COVERAGE
+-----------------------------------------------
+
+What we do:
+For each task, calculate the total number of unique member-task-days,
+the number captured by our current population, the number excluded,
+and the percentage captured.
+
+SQL:
+
+WITH BASE AS (
+    SELECT DISTINCT
+        MEMBER_ID,
+        TASK_DATE,
+        TASK_NAME,
+        ELIGIBLE_FLAG
+    FROM CC_TASKS_ELIGIBILITY
+)
+SELECT
+    TASK_NAME,
+    COUNT(*) AS TOTAL_TASK_MEMBER_DAYS,
+    SUM(ELIGIBLE_FLAG) AS ELIGIBLE_MEMBER_DAYS,
+    COUNT(*) - SUM(ELIGIBLE_FLAG) AS EXCLUDED_MEMBER_DAYS,
+    ROUND(100.0 * SUM(ELIGIBLE_FLAG) / NULLIF(COUNT(*), 0), 2)
+        AS COVERAGE_PCT
+FROM BASE
+GROUP BY 1
+ORDER BY 2 DESC;
+
+Illustrative output (not measured results):
+
+TASK_NAME             | TOTAL   | ELIGIBLE | EXCLUDED | COVERAGE
+Balance Inquiry       | 500,000 | 490,000  | 10,000   | 98%
+Payment               | 400,000 | 396,000  |  4,000   | 99%
+Activation            | 100,000 |  65,000  | 35,000   | 65%
+Set PIN               |  80,000 |  60,000  | 20,000   | 75%
+Open CC Account       |  50,000 |  10,000  | 40,000   | 20%
+
+Optional overall coverage for the binary target (any selected CC task):
+
+WITH MEMBER_DAY AS (
+    SELECT MEMBER_ID, AS_OF_DATE,
+           MAX(ELIGIBLE_FLAG) AS ELIGIBLE_FLAG
+    FROM CC_TASKS_ELIGIBILITY
+    GROUP BY 1, 2
+)
+SELECT
+    COUNT(*) AS TOTAL_POSITIVE_MEMBER_DAYS,
+    SUM(ELIGIBLE_FLAG) AS ELIGIBLE_POSITIVE_MEMBER_DAYS,
+    COUNT(*) - SUM(ELIGIBLE_FLAG) AS EXCLUDED_POSITIVE_MEMBER_DAYS,
+    ROUND(100.0 * SUM(ELIGIBLE_FLAG) / NULLIF(COUNT(*), 0), 2)
+        AS COVERAGE_PCT
+FROM MEMBER_DAY;
+
+Why this helps:
+- Quantifies how much observed activity is captured or excluded.
+- Identifies tasks particularly affected by holder-only eligibility.
+- Helps determine whether additional populations or data are required.
+- Provides evidence for target selection and possible model segmentation.
+
+Coverage is not the natural event rate or model recall. Its denominator
+is observed task-positive member-days, not the entire eligible population.
+Do not add task-level counts to estimate overall positive member-days,
+because a member may perform several tasks on the same day.
+
+Low coverage does not automatically mean a task should be excluded.
+It may still be important and predictable for the eligible population.
+Investigate why records are unmatched before drawing conclusions.
+
+
+====================================================================
+3. POPULATION EDGE CASES - BUSINESS DISCUSSION
+====================================================================
+
+All dates below are illustrative; the snapshots are Saturdays
+14 and 21 November 2026 and assumed available on those dates.
+
+CASE 1 - EXISTING CARDHOLDER PERFORMS A TASK MIDWEEK
+-------------------------------------------------
+Member A already owns a card on 14 November and makes a payment on
+18 November.
+
+TASK_DATE = 18 Nov; AS_OF_DATE = 17 Nov; POP_DATE = 14 Nov.
+
+The member exists in the 14 November population, so the task is
+retained. Weekly snapshots can support daily next-day prediction.
+
+
+CASE 2 - EXISTING BANK MEMBER OPENS THEIR FIRST CREDIT CARD MIDWEEK
+-----------------------------------------------------------------
+Member B is an active banking member, but owns no credit card on
+14 November. They open their first card on 18 November, activate it
+on 19 November and set a PIN on 20 November. The first card appears
+in the 21 November snapshot.
+
+Task        | Task date | As-of date | Pop date | Eligible?
+Open card   | 18 Nov    | 17 Nov     | 14 Nov   | No
+Activation  | 19 Nov    | 18 Nov     | 14 Nov   | No
+Set PIN     | 20 Nov    | 19 Nov     | 14 Nov   | No
+Inquiry     | 23 Nov    | 22 Nov     | 21 Nov   | Yes
+
+Why are the first three tasks excluded?
+Our current population is restricted to known credit card holders.
+The member was not in the applicable weekly eligible snapshot.
+
+Why not use the 21 November snapshot for the earlier tasks?
+It was not available at the historical prediction time. Using it to
+establish earlier eligibility would introduce look-ahead bias.
+
+There are two distinct limitations here:
+1. First-card acquisition is outside the existing-holder population
+   by definition at the time before the first account opens.
+2. After opening, genuine cardholders can remain invisible to our
+   eligibility table until the next weekly refresh.
+
+Possible improvement: use a reliable daily account-opening or card
+ownership feed that was available by the prediction cutoff. This can
+bring new holders into servicing eligibility sooner. It does not make
+first-card acquisition predictable within a strictly holder-only model.
+
+
+CASE 3 - EXISTING HOLDER OPENS AN ADDITIONAL CREDIT CARD
+------------------------------------------------------
+Member C already owns two cards on 14 November and opens a third card
+on 18 November. They activate the new card on 19 November and pay an
+older card on the same day.
+
+Both activation and payment are retained because the member was
+already eligible in the 14 November snapshot.
+
+The third card may not appear in NBR_CARDS until 21 November, but
+eligibility is not affected because the member already held cards.
+
+Implication: acquisition and onboarding are not exclusive to new
+members. Existing holders can perform these tasks too.
+
+Potential future features (subject to availability):
+- Days since first and most recent credit card opening.
+- Number of cards opened in the last 7/30 days.
+- Number of unactivated cards.
+- Current card count and recent changes in card count.
+
+At member level, we can predict both activation and payment, but we
+cannot identify which account the task belongs to without account-level
+task and ownership information.
+
+
+CASE 4 - EXISTING HOLDER CLOSES THEIR LAST CARD MIDWEEK
+-----------------------------------------------------
+Member D owns one card on 14 November and closes it on 18 November.
+Their card count becomes zero in the 21 November snapshot.
+
+Under weekly eligibility, the member remains eligible until the next
+snapshot is available, although they may no longer own an open card.
+
+This is the reverse of the new-holder problem. A weekly snapshot can
+both miss newly eligible members and temporarily retain members who
+are no longer eligible. Some post-closure tasks may still be relevant;
+confirm the intended servicing scope before excluding them.
+
+A reliable daily account-status feed can reduce this delay.
+
+
+CASE 5 - USE THE COMPLETE ACTIVE BANKING POPULATION INSTEAD
+---------------------------------------------------------
+Consider Member B from Case 2. They are already an active banking
+member on 14 November but do not own a credit card yet.
+
+If we remove the NBR_CARDS > 0 eligibility filter and use the full
+active banking population, Member B is included from 14 November.
+Their opening, activation and PIN tasks can therefore be retained,
+provided these tasks are in the target inventory.
+
+Does this eliminate the future-snapshot problem?
+Only partly. It removes the cardholder eligibility restriction for
+members already in the banking population. It does not eliminate the
+need to use point-in-time snapshots.
+
+Remaining limitations:
+- NBR_CARDS may still show zero until the next weekly refresh.
+- A brand-new banking member who joins midweek may still be absent.
+- Future snapshot data must never be used for historical predictions.
+- The expanded population is larger and may contain more low-propensity
+  observations. Data and compute requirements may increase; actual
+  prevalence and predictive performance must be measured.
+
+A complete banking population is more suitable if first-card
+acquisition is an explicit prediction objective. Existing-holder-only
+eligibility is a reasonable starting point for regular servicing.
+
+
+CASE 6 - SEPARATE MODELS FOR NEW AND EXISTING HOLDERS
+---------------------------------------------------
+There is a reasonable hypothesis that acquisition/onboarding tasks
+have different patterns from regular servicing tasks.
+
+Three different member/account states should be distinguished:
+- Active banking member with no credit card: potential acquisition.
+- Member with a recently opened card: onboarding and activation.
+- Established cardholder: ongoing servicing and potential acquisition
+  of additional cards.
+
+These states are not necessarily mutually exclusive at member level.
+For example, a holder with an old card and a newly issued card can need
+both onboarding and regular servicing tomorrow.
+
+Why separate models could help:
+- Different task distributions and relevant features.
+- Different eligible scoring populations and business objectives.
+- Ability to specialize in acquisition or onboarding patterns.
+
+Why not commit to separate models immediately?
+- Existing holders can perform acquisition/onboarding tasks too.
+- Smaller subpopulations may have insufficient training examples.
+- Separate models add development, calibration and maintenance work.
+- A single model with lifecycle features may perform equally well or
+  better. This is an empirical question, not an established finding.
+
+If separate models are eventually used, members may qualify for more
+than one model. Define eligibility and score-combination rules and
+validate the resulting task rankings on future data.
+
+
+====================================================================
+4. RECOMMENDED NEXT ACTION
+====================================================================
+
+Keep the existing weekly CC_BASE_POP. Do not rebuild it or expand it
+into daily member records at this stage.
+
+Run the three steps above and review task-level coverage. Investigate
+excluded tasks, especially opening, activation and PIN-related tasks.
+Where possible, use additional source information to distinguish first
+card acquisition, midweek ownership changes, inactive members and
+missing source records. The eligibility flag alone cannot tell us why
+an individual task was excluded.
+
+After reviewing coverage:
+1. Confirm the target inventory and current scoring population.
+2. Retain eligible tasks and aggregate to MEMBER_ID + AS_OF_DATE,
+   preserving the individual task labels and assigning TARGET = 1.
+3. Calculate the natural event rate using eligible population counts
+   across every fully observable target date, including zero-event days.
+4. Define train, validation and test periods before outcome-dependent
+   sampling. Temporal splits are recommended for daily forecasting;
+   confirm any additional member-level holdout requirements.
+5. Sample training negatives from eligible member-days without a
+   selected next-day task to achieve approximately 20% event rate,
+   subject to actual volumes and compute. Retain sampling probabilities
+   and weights. Use representative validation and test data.
+
+At this stage, the only required deliverable is the task-level coverage
+analysis. Separate models and an expanded population can be evaluated
+later using evidence from this analysis.
+
+IMPLEMENTATION NOTES
+--------------------
+- SQL is a draft and has not been executed against the source tables.
+- Target dates in the SQL are illustrative; set the actual verified
+  modeling period. Examples use November 2026 to explain the logic,
+  not to assert that task data for that month exists.
+- Confirm snapshot availability, source column definitions, completeness,
+  and the final task list before interpreting coverage.
+- All example task counts and coverage percentages are hypothetical.
