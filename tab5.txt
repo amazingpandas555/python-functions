@@ -1,0 +1,692 @@
+======================================================================
+CREDIT CARD DAILY ELIGIBILITY - STEPWISE SQL IMPLEMENTATION
+======================================================================
+
+1. OBJECTIVE AND CURRENT STATUS
+----------------------------------------------------------------------
+
+We want to identify members who were active and held at least one open
+credit card account on each observation date (AS_OF_DATE), so that we
+can predict whether they perform a selected task on the following day.
+
+Existing approach:
+- DEMOGRAPHICS: Friday snapshots, active member status.
+- MEMBER_FEATURES: Saturday snapshots, NBR_CARDS > 0.
+- CC_BASE_POP: historical weekly eligible population.
+- CC_TASKS_MAPPED: historical tasks with AS_OF_DATE and POP_DATE.
+- CC_TASKS_ELIGIBILITY: historical tasks with the existing ELIGIBLE_FLAG.
+- Existing task coverage results serve as the comparison baseline.
+
+New sources:
+- CC_ARRANGEMENT: account-to-member mapping, card opening date and
+  test-account exclusion fields. Closure dates are not confirmed.
+- DAILY_BALANCE: account-level daily balance records. Whether these
+  represent all open accounts, including zero-balance accounts, and
+  exclude closed accounts needs verification.
+
+Proposed approach:
+- Continue using weekly DEMOGRAPHICS for active member status.
+- Use CC_ARRANGEMENT + DAILY_BALANCE to identify daily card ownership,
+  if the sources are verified to support that definition.
+- Keep weekly MEMBER_FEATURES for historical features and comparison.
+- Use the existing task data for next-day outcomes.
+- Compare the new eligibility definition with the old one on exactly
+  the same observation dates and task records.
+
+Do not overwrite the existing weekly population or eligibility tables.
+Do not perform backfilling or use future snapshots.
+
+This guide implements a one-week pilot, not the entire historical daily
+population. Full-history sampling will be implemented after agreement
+on the revised eligibility definition and actual positive volumes.
+
+SQL notes:
+- Snowflake SQL; Python is not needed for this stage.
+- Replace placeholder source names/columns with actual names.
+- ACCOUNT_ID must be the correct shared account/arrangement key.
+- TEST_ACCOUNT_FLAG = 0 and STATUS_CODE = 'ACTIVE' are illustrative
+  filters; confirm actual values and treatment of nulls.
+- If the arrangement source includes other products, apply the verified
+  credit card product filter consistently in all relevant queries.
+- The pilot assumes daily records are available by the scoring cutoff
+  on BALANCE_DATE and the paired Friday demographics are available by
+  Saturday. Confirm these assumptions before using the result to train
+  a next-day model. If feeds arrive later, the reference dates must be
+  adjusted to match the actual information available at prediction time.
+- Run sections in order in the same Snowflake session. TEMP tables are
+  session-scoped. SQL has not been executed against the actual sources.
+
+Illustrative pilot dates (inclusive start, exclusive end; replace as needed):
+
+SET PILOT_START = '2026-10-17';
+SET PILOT_END   = '2026-10-24';
+
+This means AS_OF_DATE = 17 to 23 Oct 2026 and TARGET_DATE = 18 to 24 Oct.
+Choose a complete historical week with all sources available.
+
+
+======================================================================
+2. INITIAL CHECKS ON THE NEW CARD TABLES
+======================================================================
+
+QUERY 1 - CHECK DAILY BALANCE RECORDS ACROSS A COMPLETE WEEK
+----------------------------------------------------------------------
+
+SELECT
+    BALANCE_DATE::DATE AS BALANCE_DATE,
+    DAYNAME(BALANCE_DATE::DATE) AS DAY_NAME,
+    COUNT(*) AS TOTAL_ROWS,
+    COUNT(DISTINCT ACCOUNT_ID) AS UNIQUE_ACCOUNTS,
+    COALESCE(COUNT_IF(BALANCE = 0), 0) AS ZERO_BALANCE_ROWS,
+    COALESCE(COUNT_IF(BALANCE IS NULL), 0) AS NULL_BALANCE_ROWS,
+    COALESCE(COUNT_IF(ACCOUNT_ID IS NULL), 0) AS NULL_ACCOUNT_ROWS
+FROM DAILY_BALANCE
+WHERE BALANCE_DATE >= $PILOT_START::DATE
+  AND BALANCE_DATE <  $PILOT_END::DATE
+GROUP BY 1, 2
+ORDER BY 1;
+
+Why:
+We need to determine whether the balance table is a regular daily
+snapshot or a table that only records accounts on days with activity.
+
+Expected output: one row per balance date, with account counts,
+zero-balance counts and null checks. Populate these from the query.
+
+How to interpret:
+- Expect seven dates, including Saturday and Sunday.
+- Stable account counts and zero-balance records are encouraging.
+- Missing dates, sharp weekend drops or large unexplained variations
+  require investigation.
+- TOTAL_ROWS > UNIQUE_ACCOUNTS can indicate multiple rows per account
+  per day (for example, balance types). Understand the source grain.
+- If this source includes non-card accounts, these are source-wide
+  counts. Query 2 checks the relevant card accounts specifically.
+
+Important: stable daily counts and zero-balance records do NOT prove
+that every open account is present or that closed accounts are absent.
+The table definition and known examples should confirm those points.
+
+
+QUERY 2 - COMPARE DAILY MEMBERS WITH EXISTING WEEKLY MEMBERS
+----------------------------------------------------------------------
+
+WITH DAILY_MEMBERS AS (
+    SELECT DISTINCT
+        A.MEMBER_ID,
+        B.BALANCE_DATE::DATE AS BALANCE_DATE
+    FROM CC_ARRANGEMENT A
+    INNER JOIN DAILY_BALANCE B
+        ON A.ACCOUNT_ID = B.ACCOUNT_ID
+    WHERE A.TEST_ACCOUNT_FLAG = 0
+      AND A.MEMBER_ID IS NOT NULL
+      AND A.CARD_OPEN_DATE::DATE <= B.BALANCE_DATE::DATE
+      AND B.BALANCE_DATE >= $PILOT_START::DATE
+      AND B.BALANCE_DATE <  $PILOT_END::DATE
+),
+WEEKLY_POP AS (
+    SELECT DISTINCT MEMBER_ID
+    FROM CC_BASE_POP
+    WHERE POP_DATE::DATE = $PILOT_START::DATE
+),
+WEEKLY_COUNT AS (
+    SELECT COUNT(*) AS WEEKLY_MEMBERS FROM WEEKLY_POP
+),
+DAILY_COUNTS AS (
+    SELECT
+        D.BALANCE_DATE,
+        COUNT(*) AS DAILY_MEMBERS,
+        COUNT(P.MEMBER_ID) AS MATCHED_MEMBERS
+    FROM DAILY_MEMBERS D
+    LEFT JOIN WEEKLY_POP P
+        ON D.MEMBER_ID = P.MEMBER_ID
+    GROUP BY 1
+)
+SELECT
+    D.BALANCE_DATE,
+    D.DAILY_MEMBERS,
+    W.WEEKLY_MEMBERS,
+    D.MATCHED_MEMBERS,
+    W.WEEKLY_MEMBERS - D.MATCHED_MEMBERS AS WEEKLY_ONLY_MEMBERS,
+    D.DAILY_MEMBERS - D.MATCHED_MEMBERS AS DAILY_ONLY_MEMBERS,
+    ROUND(100.0 * D.MATCHED_MEMBERS /
+          NULLIF(W.WEEKLY_MEMBERS, 0), 2) AS COVERAGE_PCT
+FROM DAILY_COUNTS D
+CROSS JOIN WEEKLY_COUNT W
+ORDER BY 1;
+
+Why:
+Our existing weekly population is a useful reference for whether the
+new source contains the members we already expect to hold cards.
+
+Expected output: one row per balance date, showing population counts,
+overlap, unmatched members and coverage. Populate these from the query.
+
+How to interpret:
+- MATCHED_MEMBERS: members found in both sources.
+- WEEKLY_ONLY_MEMBERS: existing eligible members not found in the
+  daily card source on that date.
+- DAILY_ONLY_MEMBERS: members in the daily card source but not the
+  existing weekly eligible population. They may be new cardholders,
+  inactive members, or differences in source definitions.
+- COVERAGE_PCT: share of the weekly population found in the daily
+  source. This is population overlap, NOT task coverage.
+
+High, stable overlap is encouraging. Compare the Saturday result
+first because the two sources refer to the same effective date.
+Differences later in the week may also reflect genuine account openings
+or closures. This query does not yet apply the active-member filter to
+the daily source, so DAILY_MEMBERS may exceed WEEKLY_MEMBERS.
+
+Do not infer that every DAILY_ONLY member is a new cardholder or that
+all WEEKLY_ONLY members are data errors.
+
+
+ADDITIONAL SOURCE CHECKS BEFORE ACCEPTING THE DAILY SOURCE
+----------------------------------------------------------------------
+
+Inspect available columns:
+
+DESC TABLE CC_ARRANGEMENT;
+DESC TABLE DAILY_BALANCE;
+
+Confirm:
+1. Correct account key, credit card filter and test-account exclusion.
+2. ACCOUNT_ID maps to MEMBER_ID reliably, including historical dates.
+3. Historical account records are retained, not just current accounts.
+4. Daily rows include open accounts with no activity and zero balance.
+5. Closed accounts do not continue to appear as open accounts, e.g.,
+   residual balances after closure. If they do, an as-of open-status
+   filter is required. Without it, daily presence is not ownership.
+6. Batch completion/availability times relative to scoring cutoff.
+7. The arrangement mapping and opening date were known at the relevant
+   prediction time, rather than added retrospectively.
+
+Example: check multiple member mappings for the same account.
+
+SELECT
+    ACCOUNT_ID,
+    COUNT(DISTINCT MEMBER_ID) AS MEMBER_COUNT,
+    COUNT(DISTINCT CARD_OPEN_DATE::DATE) AS OPEN_DATE_COUNT
+FROM CC_ARRANGEMENT
+WHERE TEST_ACCOUNT_FLAG = 0
+GROUP BY 1
+HAVING COUNT(DISTINCT MEMBER_ID) > 1
+    OR COUNT(DISTINCT CARD_OPEN_DATE::DATE) > 1;
+
+Interpretation:
+Investigate unexpected multiple member mappings and conflicting open
+dates. If joint ownership is valid, use the same approved member-to-
+account definition as the existing NBR_CARDS population. If the source
+is versioned, apply the correct historical validity rules instead of
+joining all versions. Also check null keys, null opening dates, null
+test flags, and missing batches. Do not hide conflicting source rows
+with DISTINCT.
+
+Decision gate:
+Proceed with the SQL below only if daily account presence can reliably
+represent open credit card ownership, or an appropriate historical
+status filter is available. Otherwise retain the weekly baseline until
+a reliable ownership source is identified.
+
+
+======================================================================
+3. STEP 1 - CREATE DAILY CREDIT CARD HOLDERS
+======================================================================
+
+What:
+Join CC_ARRANGEMENT with DAILY_BALANCE on the account key. This attaches
+MEMBER_ID to each daily account record. Aggregate to member-date level
+because a member can have more than one credit card account.
+
+CREATE OR REPLACE TEMP TABLE CC_DAILY_HOLDERS AS
+SELECT
+    A.MEMBER_ID,
+    B.BALANCE_DATE::DATE AS AS_OF_DATE,
+    COUNT(DISTINCT A.ACCOUNT_ID) AS NBR_CARDS
+FROM CC_ARRANGEMENT A
+INNER JOIN DAILY_BALANCE B
+    ON A.ACCOUNT_ID = B.ACCOUNT_ID
+WHERE A.TEST_ACCOUNT_FLAG = 0
+  AND A.MEMBER_ID IS NOT NULL
+  AND A.CARD_OPEN_DATE::DATE <= B.BALANCE_DATE::DATE
+  AND B.BALANCE_DATE >= $PILOT_START::DATE
+  AND B.BALANCE_DATE <  $PILOT_END::DATE
+GROUP BY 1, 2;
+
+Add approved historical open-account/status filtering here if the
+balance source contains closed accounts or mixed account types.
+
+Synthetic example (not source data):
+
+CC_ARRANGEMENT
+MEMBER_ID   ACCOUNT_ID   CARD_OPEN_DATE
+A           CC01         01-Jan
+A           CC02         01-Mar
+B           CC03         19-Oct
+C           CC04         01-Apr
+
+DAILY_BALANCE (subset)
+ACCOUNT_ID   BALANCE_DATE   BALANCE
+CC01         18-Oct          500
+CC02         18-Oct          200
+CC04         18-Oct          800
+CC01         19-Oct          550
+CC02         19-Oct          200
+CC03         19-Oct            0
+CC04         19-Oct          800
+
+CC_DAILY_HOLDERS (output)
+MEMBER_ID   AS_OF_DATE   NBR_CARDS
+A           18-Oct           2
+C           18-Oct           1
+A           19-Oct           2
+B           19-Oct           1
+C           19-Oct           1
+
+Why:
+Member B appears from 19 Oct, the day their first card opens and is
+represented in the daily source. We do not need to wait until the next
+Saturday snapshot. The balance amount is not needed for eligibility.
+
+Validation:
+
+SELECT MEMBER_ID, AS_OF_DATE, COUNT(*) AS CNT
+FROM CC_DAILY_HOLDERS
+GROUP BY 1, 2
+HAVING COUNT(*) > 1;
+
+Expected: zero rows.
+
+SELECT AS_OF_DATE, COUNT(*) AS MEMBERS, SUM(NBR_CARDS) AS ACCOUNTS
+FROM CC_DAILY_HOLDERS
+GROUP BY 1
+ORDER BY 1;
+
+Expected: seven dates, positive counts and no unexplained changes.
+
+
+======================================================================
+4. STEP 2 - MAP DAILY DATES TO THE WEEKLY DEMOGRAPHICS SNAPSHOT
+======================================================================
+
+What:
+Keep the same Friday/Saturday weekly convention used in the existing
+population. For each observation date, identify the applicable
+Saturday POP_DATE and its preceding Friday DEMO_DATE.
+
+This does not make credit card ownership weekly again. It only tells us
+which demographics status to use on each observation date.
+
+CREATE OR REPLACE TEMP TABLE CC_PILOT_DATE_MAP AS
+WITH DATES AS (
+    SELECT DATEADD(DAY, ROW_NUMBER() OVER (ORDER BY SEQ4()) - 1,
+                   $PILOT_START::DATE)::DATE AS AS_OF_DATE
+    FROM TABLE(GENERATOR(ROWCOUNT => 7))
+),
+MAPPED AS (
+    SELECT
+        AS_OF_DATE,
+        DATEADD(DAY, -MOD(DAYOFWEEKISO(AS_OF_DATE) + 1, 7),
+                AS_OF_DATE)::DATE AS POP_DATE
+    FROM DATES
+    WHERE AS_OF_DATE < $PILOT_END::DATE
+)
+SELECT
+    AS_OF_DATE,
+    POP_DATE,
+    DATEADD(DAY, -1, POP_DATE)::DATE AS DEMO_DATE,
+    DATEADD(DAY, 1, AS_OF_DATE)::DATE AS TARGET_DATE
+FROM MAPPED;
+
+SELECT * FROM CC_PILOT_DATE_MAP ORDER BY AS_OF_DATE;
+
+Illustrative output for the example pilot dates:
+AS_OF_DATE   POP_DATE   DEMO_DATE   TARGET_DATE
+17-Oct       17-Oct     16-Oct      18-Oct
+18-Oct       17-Oct     16-Oct      19-Oct
+19-Oct       17-Oct     16-Oct      20-Oct
+20-Oct       17-Oct     16-Oct      21-Oct
+21-Oct       17-Oct     16-Oct      22-Oct
+22-Oct       17-Oct     16-Oct      23-Oct
+23-Oct       17-Oct     16-Oct      24-Oct
+
+Why:
+This preserves the existing active-member definition and isolates the
+change from weekly to daily ownership. The same Friday demographics
+snapshot is used for all seven observation dates. The next Saturday
+uses the next Friday snapshot. We do not backfill a future status.
+
+Note:
+The date arithmetic assumes the established uninterrupted weekly
+schedule. Verify each mapped DEMO_DATE and POP_DATE exists and was
+available by the appropriate cutoff. The generator is deliberately
+limited to seven days for this pilot.
+
+
+======================================================================
+5. STEP 3 - APPLY ACTIVE MEMBER STATUS
+======================================================================
+
+What:
+Join daily credit card holders with the applicable Friday demographics
+snapshot and retain only active banking members.
+
+CREATE OR REPLACE TEMP TABLE CC_DAILY_ELIGIBLE AS
+WITH ACTIVE_MEMBERS AS (
+    SELECT DISTINCT
+        MEMBER_ID,
+        SNAPSHOT_DATE::DATE AS DEMO_DATE
+    FROM DEMOGRAPHICS
+    WHERE STATUS_CODE = 'ACTIVE'
+      AND MEMBER_ID IS NOT NULL
+      AND SNAPSHOT_DATE >= DATEADD(DAY, -1, $PILOT_START::DATE)
+      AND SNAPSHOT_DATE <  $PILOT_END::DATE
+)
+SELECT
+    C.MEMBER_ID,
+    C.AS_OF_DATE,
+    M.TARGET_DATE,
+    M.DEMO_DATE,
+    M.POP_DATE,
+    C.NBR_CARDS
+FROM CC_DAILY_HOLDERS C
+INNER JOIN CC_PILOT_DATE_MAP M
+    ON C.AS_OF_DATE = M.AS_OF_DATE
+INNER JOIN ACTIVE_MEMBERS D
+    ON C.MEMBER_ID = D.MEMBER_ID
+   AND M.DEMO_DATE = D.DEMO_DATE;
+
+Before filtering, verify demographics is unique or has an approved
+status resolution rule at MEMBER_ID + SNAPSHOT_DATE grain. DISTINCT
+only removes identical eligible keys; it cannot resolve conflicting
+active and inactive records.
+
+Synthetic example:
+Friday demographics shows A and B are active, while C is inactive.
+
+                      17-Oct  18-Oct  19-Oct  20-Oct
+Member A active          Yes     Yes     Yes     Yes
+Member B active          Yes     Yes     Yes     Yes
+Member C active           No      No      No      No
+
+Member A owns card       Yes     Yes     Yes     Yes
+Member B owns card        No      No     Yes     Yes
+Member C owns card       Yes     Yes     Yes     Yes
+
+FINAL ELIGIBILITY = ACTIVE MEMBER AND DAILY CARD OWNERSHIP
+
+Member A eligible        Yes     Yes     Yes     Yes
+Member B eligible         No      No     Yes     Yes
+Member C eligible         No      No      No      No
+
+Expected output (subset):
+MEMBER_ID   AS_OF_DATE   DEMO_DATE   POP_DATE   NBR_CARDS
+A           18-Oct       16-Oct      17-Oct       2
+A           19-Oct       16-Oct      17-Oct       2
+B           19-Oct       16-Oct      17-Oct       1
+
+Why:
+We keep weekly active status but update credit card ownership daily.
+Member B can enter the population midweek. Member C remains excluded
+because they do not meet the active-member requirement.
+
+POP_DATE is retained as the weekly reference, not as the date on which
+ownership was measured. NBR_CARDS here is the daily ownership count,
+not the weekly feature of the same name. Keep that distinction during
+feature integration (rename if necessary).
+
+Validation:
+
+SELECT MEMBER_ID, AS_OF_DATE, COUNT(*) AS CNT
+FROM CC_DAILY_ELIGIBLE
+GROUP BY 1, 2
+HAVING COUNT(*) > 1;
+
+Expected: zero rows.
+
+SELECT
+    M.AS_OF_DATE,
+    M.DEMO_DATE,
+    M.POP_DATE,
+    COUNT(E.MEMBER_ID) AS ELIGIBLE_MEMBERS,
+    COUNT(DISTINCT E.MEMBER_ID) AS UNIQUE_MEMBERS,
+    COALESCE(SUM(E.NBR_CARDS), 0) AS TOTAL_CARDS
+FROM CC_PILOT_DATE_MAP M
+LEFT JOIN CC_DAILY_ELIGIBLE E
+    ON M.AS_OF_DATE = E.AS_OF_DATE
+GROUP BY 1, 2, 3
+ORDER BY 1;
+
+Expected: all seven dates, broadly comparable population counts to the
+weekly baseline, ELIGIBLE_MEMBERS = UNIQUE_MEMBERS. A zero or unusually
+low population is a blocker; investigate missing feeds or joins.
+
+
+======================================================================
+6. STEP 4 - ATTACH REVISED ELIGIBILITY TO EXISTING TASKS
+======================================================================
+
+What:
+Reuse CC_TASKS_ELIGIBILITY. It already contains the historical task
+records, AS_OF_DATE, POP_DATE and the old weekly ELIGIBLE_FLAG.
+Do not use only old eligible tasks: retain both old flags (0 and 1).
+We want to observe both gains and losses under the new definition.
+
+First confirm task data completeness for 18-24 Oct and the same task
+inventory/mapping for both eligibility definitions. Missing target-day
+records must not be treated as genuine zero outcomes.
+
+Check for invalid keys or inconsistent old flags (expect zero rows):
+
+SELECT MEMBER_ID, AS_OF_DATE, TASK_DATE, TASK_NAME, POP_DATE,
+       ELIGIBLE_FLAG
+FROM CC_TASKS_ELIGIBILITY
+WHERE AS_OF_DATE >= $PILOT_START::DATE
+  AND AS_OF_DATE <  $PILOT_END::DATE
+  AND (MEMBER_ID IS NULL OR TASK_NAME IS NULL OR TASK_DATE IS NULL
+       OR TASK_DATE::DATE <> DATEADD(DAY, 1, AS_OF_DATE::DATE)
+       OR POP_DATE IS NULL OR ELIGIBLE_FLAG IS NULL
+       OR ELIGIBLE_FLAG NOT IN (0, 1));
+
+SELECT MEMBER_ID, AS_OF_DATE::DATE AS AS_OF_DATE
+FROM CC_TASKS_ELIGIBILITY
+WHERE AS_OF_DATE >= $PILOT_START::DATE
+  AND AS_OF_DATE <  $PILOT_END::DATE
+GROUP BY 1, 2
+HAVING COUNT(DISTINCT ELIGIBLE_FLAG) > 1
+    OR COUNT(DISTINCT POP_DATE::DATE) > 1;
+
+Check that old POP_DATE agrees with the pilot calendar. Any mismatch
+must be resolved before comparison:
+
+SELECT COUNT(*) AS MISMATCHED_ROWS
+FROM CC_TASKS_ELIGIBILITY T
+INNER JOIN CC_PILOT_DATE_MAP M
+    ON T.AS_OF_DATE::DATE = M.AS_OF_DATE
+WHERE T.POP_DATE::DATE <> M.POP_DATE;
+
+Expected: zero mismatched rows.
+
+Create the comparison table:
+
+CREATE OR REPLACE TEMP TABLE CC_TASKS_ELIGIBILITY_COMPARE AS
+WITH TASKS AS (
+    SELECT DISTINCT
+        MEMBER_ID,
+        AS_OF_DATE::DATE AS AS_OF_DATE,
+        TASK_DATE::DATE AS TASK_DATE,
+        TASK_NAME,
+        POP_DATE::DATE AS POP_DATE,
+        ELIGIBLE_FLAG AS OLD_ELIGIBLE_FLAG
+    FROM CC_TASKS_ELIGIBILITY
+    WHERE AS_OF_DATE >= $PILOT_START::DATE
+      AND AS_OF_DATE <  $PILOT_END::DATE
+)
+SELECT
+    T.*,
+    CASE WHEN E.MEMBER_ID IS NOT NULL THEN 1 ELSE 0 END
+        AS NEW_ELIGIBLE_FLAG
+FROM TASKS T
+LEFT JOIN CC_DAILY_ELIGIBLE E
+    ON T.MEMBER_ID = E.MEMBER_ID
+   AND T.AS_OF_DATE = E.AS_OF_DATE;
+
+Why LEFT JOIN:
+A missing match is the information we need to calculate coverage.
+An INNER JOIN would discard excluded observations and invalidate the
+coverage denominator.
+
+Synthetic example:
+MEMBER   AS_OF_DATE   TASK_DATE   TASK          OLD_FLAG  NEW_FLAG
+A        18-Oct       19-Oct      Payment           1         1
+B        18-Oct       19-Oct      Open Card         0         0
+B        19-Oct       20-Oct      Mailing Status    0         1
+B        20-Oct       21-Oct      Activation        0         1
+
+Member B's first opening is still excluded: the member did not have a
+card on 18 Oct. Subsequent servicing tasks can now be included if the
+member is active and the new ownership was available on AS_OF_DATE.
+
+Validation: expect no duplicate member-date-task keys.
+
+SELECT MEMBER_ID, AS_OF_DATE, TASK_NAME, COUNT(*) AS CNT
+FROM CC_TASKS_ELIGIBILITY_COMPARE
+GROUP BY 1, 2, 3
+HAVING COUNT(*) > 1;
+
+Compare row counts with the distinct task rows of the existing table
+for the same pilot dates. They must be equal. The existing task table
+must contain the full task inventory, not an already-filtered subset
+of eligible tasks. Reuse any agreed canonical task mapping unchanged.
+
+
+======================================================================
+7. STEP 5 - COMPARE OLD AND NEW TASK COVERAGE
+======================================================================
+
+QUERY A - INDIVIDUAL TASK COVERAGE
+----------------------------------------------------------------------
+
+SELECT
+    TASK_NAME,
+    COUNT(*) AS TOTAL_TASK_MEMBER_DAYS,
+    SUM(OLD_ELIGIBLE_FLAG) AS OLD_ELIGIBLE_MEMBER_DAYS,
+    SUM(NEW_ELIGIBLE_FLAG) AS NEW_ELIGIBLE_MEMBER_DAYS,
+    COUNT(*) - SUM(OLD_ELIGIBLE_FLAG) AS OLD_EXCLUDED_MEMBER_DAYS,
+    COUNT(*) - SUM(NEW_ELIGIBLE_FLAG) AS NEW_EXCLUDED_MEMBER_DAYS,
+    COALESCE(COUNT_IF(OLD_ELIGIBLE_FLAG = 0
+                      AND NEW_ELIGIBLE_FLAG = 1), 0) AS NEWLY_ELIGIBLE,
+    COALESCE(COUNT_IF(OLD_ELIGIBLE_FLAG = 1
+                      AND NEW_ELIGIBLE_FLAG = 0), 0) AS NO_LONGER_ELIGIBLE,
+    ROUND(100.0 * SUM(OLD_ELIGIBLE_FLAG) /
+          NULLIF(COUNT(*), 0), 2) AS OLD_COVERAGE_PCT,
+    ROUND(100.0 * SUM(NEW_ELIGIBLE_FLAG) /
+          NULLIF(COUNT(*), 0), 2) AS NEW_COVERAGE_PCT,
+    ROUND(100.0 * (SUM(NEW_ELIGIBLE_FLAG) - SUM(OLD_ELIGIBLE_FLAG)) /
+          NULLIF(COUNT(*), 0), 2) AS COVERAGE_CHANGE_PP
+FROM CC_TASKS_ELIGIBILITY_COMPARE
+GROUP BY 1
+ORDER BY 2 DESC;
+
+Expected output: one row per task, showing old and new coverage,
+gains, losses and net coverage change. Populate these from the query.
+
+How to interpret:
+- OLD_COVERAGE_PCT: share of task observations captured by weekly
+  ownership eligibility.
+- NEW_COVERAGE_PCT: share captured by daily ownership eligibility.
+- COVERAGE_CHANGE_PP: percentage-point difference, not relative growth.
+- NEWLY_ELIGIBLE: old flag 0, new flag 1.
+- NO_LONGER_ELIGIBLE: old flag 1, new flag 0.
+
+Coverage change alone can hide simultaneous gains and losses.
+A net improvement occurs when newly eligible observations outnumber
+no-longer-eligible observations. Investigate both groups. Losses may reflect genuine card closures,
+source coverage gaps, or differences in ownership definitions.
+
+
+QUERY B - OVERALL BINARY COVERAGE
+----------------------------------------------------------------------
+
+WITH BINARY_BASE AS (
+    SELECT
+        MEMBER_ID,
+        AS_OF_DATE,
+        MAX(OLD_ELIGIBLE_FLAG) AS OLD_ELIGIBLE_FLAG,
+        MAX(NEW_ELIGIBLE_FLAG) AS NEW_ELIGIBLE_FLAG
+    FROM CC_TASKS_ELIGIBILITY_COMPARE
+    GROUP BY 1, 2
+)
+SELECT
+    COUNT(*) AS TOTAL_POSITIVE_MEMBER_DAYS,
+    SUM(OLD_ELIGIBLE_FLAG) AS OLD_ELIGIBLE_MEMBER_DAYS,
+    SUM(NEW_ELIGIBLE_FLAG) AS NEW_ELIGIBLE_MEMBER_DAYS,
+    COALESCE(COUNT_IF(OLD_ELIGIBLE_FLAG = 0
+                      AND NEW_ELIGIBLE_FLAG = 1), 0) AS NEWLY_ELIGIBLE,
+    COALESCE(COUNT_IF(OLD_ELIGIBLE_FLAG = 1
+                      AND NEW_ELIGIBLE_FLAG = 0), 0) AS NO_LONGER_ELIGIBLE,
+    ROUND(100.0 * SUM(OLD_ELIGIBLE_FLAG) /
+          NULLIF(COUNT(*), 0), 2) AS OLD_BINARY_COVERAGE_PCT,
+    ROUND(100.0 * SUM(NEW_ELIGIBLE_FLAG) /
+          NULLIF(COUNT(*), 0), 2) AS NEW_BINARY_COVERAGE_PCT,
+    ROUND(100.0 * (SUM(NEW_ELIGIBLE_FLAG) - SUM(OLD_ELIGIBLE_FLAG)) /
+          NULLIF(COUNT(*), 0), 2) AS COVERAGE_CHANGE_PP
+FROM BINARY_BASE;
+
+Why:
+A member can perform several tasks on the same day. For the binary
+model, that member-day counts as one positive observation, not multiple.
+Both flags must be consistent across tasks for a given member-day;
+the earlier quality checks establish this before the MAX aggregation.
+
+An increase in coverage means that a greater proportion of historical
+positive member-days falls within the revised eligible population.
+It does NOT mean model accuracy has improved.
+
+Important: use the old and new results on identical pilot dates, then
+repeat on representative weeks before comparing with the full
+historical baseline. Do not select a population solely because its
+coverage is higher.
+
+
+======================================================================
+8. DECISION AND NEXT STEPS (AFTER THE PILOT)
+======================================================================
+
+Review the following outputs before moving forward:
+- Initial daily account counts and weekly population overlap.
+- Daily eligible member counts and validation results.
+- Old vs new task-level coverage, including gained and lost cases.
+- Old vs new overall binary coverage.
+- Confirmation of account status semantics, source completeness and
+  actual data availability before the prediction cutoff.
+
+If daily eligibility is valid and sufficiently useful, adopt it.
+If it is not valid, retain the existing weekly population as baseline.
+The choice must be reproducible in daily scoring, not merely increase
+historical coverage. No final choice has been made in this guide.
+
+After agreeing on eligibility:
+1. Finalize selected task labels and historical dates.
+2. Construct all eligible positive member-days (TARGET = 1), retaining
+   individual task labels.
+3. Calculate daily eligible counts and positive counts. Potential
+   negatives = eligible member-days minus positive member-days.
+4. Decide temporal train, validation and test periods before sampling.
+5. Sample eligible training negatives to reach the agreed event rate.
+   Retain sampling rates.
+6. Construct representative validation and test samples independently
+   of their targets, preserving natural prevalence.
+7. Validate keys, eligibility, labels, split boundaries and sampling.
+8. Append historical features using point-in-time available sources.
+
+The full historical daily population could be large. We do not need to
+permanently materialize that entire population. Pilot the queries for
+a week, then use date batches and retain only the required positive
+and sampled negative keys after finalizing the design.
+
+Use SQL for population development and sampling. Python can be used
+later for exploratory analysis, model development or orchestration.
+
+END OF GUIDE
