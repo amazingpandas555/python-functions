@@ -1,0 +1,463 @@
+Essential Snowflake SQL | Execution order
+======================================================================
+
+OBJECTIVE
+---------
+Create a compressed eligibility reference:
+    MEMBER_ID, ELIGIBLE_FROM, ELIGIBLE_TO
+
+A member is eligible when active (weekly Demographics proxy) and has
+at least one open credit card at the prediction cutoff.
+This is an intermediate table for the eventual modeling base:
+    MEMBER_ID, ASOF_DATE, TARGET_1D, SPLIT
+
+Use a one-month pilot first. Do not build the full daily population.
+All table/column names and status/test-account codes below are assumed;
+replace them with verified source definitions. Run in one Snowflake
+session because the intermediate tables are temporary.
+
+STEP 0 - SET PILOT PARAMETERS
+======================================================================
+
+SET START_DATE = '2026-10-01';
+SET END_DATE   = '2026-10-30';
+
+These are ASOF dates, not target dates. Oct 30 is the final observable
+ASOF date if complete task history ends Oct 31. The previous Friday's
+Demographics snapshot and earlier overlapping account records must be
+included. Expand the dates after the pilot succeeds.
+
+STEP 1 - VALIDATE CC_ARRANGEMENT
+======================================================================
+
+1A. Lifecycle status, current-version indicator and data quality
+--------------------------------------------------------------
+
+SELECT
+    LIFECYCLE_STATUS_CODE,
+    COUNT(*) AS RECORD_COUNT,
+    COUNT(DISTINCT ACCOUNT_ID) AS ACCOUNT_COUNT,
+    COUNT_IF(YEAR(VALID_TO) = 9999) AS VALID_TO_9999_COUNT,
+    COUNT_IF(MEMBER_ID IS NULL OR ACCOUNT_ID IS NULL) AS MISSING_KEYS,
+    COUNT_IF(ACCOUNT_OPEN_DATE IS NULL) AS MISSING_OPEN_DATE,
+    COUNT_IF(VALID_FROM IS NULL OR VALID_TO IS NULL) AS MISSING_VALIDITY,
+    COUNT_IF(VALID_FROM >= VALID_TO) AS NON_POSITIVE_INTERVALS,
+    COUNT_IF(LIFECYCLE_STATUS_CODE = 'OP'
+        AND VALID_FROM::DATE < ACCOUNT_OPEN_DATE::DATE) AS OP_BEFORE_OPEN
+FROM CC_ARRANGEMENT
+WHERE TEST_ACCOUNT_FLAG = 0
+GROUP BY 1
+ORDER BY 2 DESC;
+
+WHY / INTERPRETATION:
+- Establish the prevalence of OP, CL, -1 and any unexpected statuses.
+- If CL records also end in 9999, that supports the interpretation that
+  9999 denotes an indefinitely valid record version, not open status.
+- Treat -1 as unknown until its business meaning is confirmed.
+- Distinct account counts across statuses are not additive.
+- Investigate missing keys, invalid dates and OP before opening.
+  The non-positive check assumes exclusive VALID_TO. Confirm how null
+  test-account flags should be handled; the draft excludes them.
+
+1B. Account-level lifecycle combinations and potentially missing history
+----------------------------------------------------------------------
+
+WITH ACCOUNT_HISTORY AS (
+    SELECT
+        ACCOUNT_ID,
+        MAX(IFF(LIFECYCLE_STATUS_CODE = 'OP', 1, 0)) AS HAS_OP,
+        MAX(IFF(LIFECYCLE_STATUS_CODE = 'CL', 1, 0)) AS HAS_CL,
+        MAX(IFF(LIFECYCLE_STATUS_CODE = '-1', 1, 0)) AS HAS_UNKNOWN,
+        MIN(ACCOUNT_OPEN_DATE::DATE) AS OPEN_DATE,
+        MIN(VALID_FROM::DATE) AS FIRST_VALID_DATE
+    FROM CC_ARRANGEMENT
+    WHERE TEST_ACCOUNT_FLAG = 0
+      AND ACCOUNT_ID IS NOT NULL
+    GROUP BY 1
+)
+SELECT
+    HAS_OP, HAS_CL, HAS_UNKNOWN,
+    COUNT(*) AS ACCOUNT_COUNT,
+    COUNT_IF(OPEN_DATE < FIRST_VALID_DATE) AS OPEN_BEFORE_HISTORY,
+    COUNT_IF(
+        OPEN_DATE <= $END_DATE::DATE
+        AND FIRST_VALID_DATE > $START_DATE::DATE
+        AND OPEN_DATE < FIRST_VALID_DATE
+    ) AS POTENTIAL_MISSING_PILOT_HISTORY
+FROM ACCOUNT_HISTORY
+GROUP BY 1, 2, 3
+ORDER BY ACCOUNT_COUNT DESC;
+
+WHY / INTERPRETATION:
+- OP only: recorded open status, not proof of current ownership.
+- OP + CL: both lifecycle states are represented.
+- CL only: investigate missing historical OP records, especially where
+  the open date and first recorded validity suggest a pilot-period gap.
+- -1: unknown status; do not assume it is open or closed.
+- POTENTIAL_MISSING_PILOT_HISTORY flags possible missing history, not
+  proven open ownership. Do not automatically backfill from OPEN_DATE.
+- Run this across available history, not just versions starting in the
+  pilot month. Confirm ACCOUNT_ID is a stable business key.
+
+1C. Validate account-to-member mapping
+--------------------------------------
+
+SELECT ACCOUNT_ID, COUNT(DISTINCT MEMBER_ID) AS MEMBER_COUNT
+FROM CC_ARRANGEMENT
+WHERE TEST_ACCOUNT_FLAG = 0 AND ACCOUNT_ID IS NOT NULL
+GROUP BY 1
+HAVING COUNT(DISTINCT MEMBER_ID) > 1
+LIMIT 100;
+
+WHY / INTERPRETATION:
+Multiple members may be legitimate (e.g., joint ownership) or a mapping
+problem; confirm the correct ownership relationship and account key.
+If accounts are not globally unique, use the verified composite key.
+
+1D. Gaps, overlaps and conflicting account versions
+--------------------------------------------------
+
+WITH VERSIONS AS (
+    SELECT DISTINCT
+        MEMBER_ID, ACCOUNT_ID, LIFECYCLE_STATUS_CODE,
+        VALID_FROM, VALID_TO
+    FROM CC_ARRANGEMENT
+    WHERE TEST_ACCOUNT_FLAG = 0
+      AND MEMBER_ID IS NOT NULL AND ACCOUNT_ID IS NOT NULL
+      AND VALID_FROM IS NOT NULL AND VALID_TO IS NOT NULL
+      AND VALID_FROM < VALID_TO
+      AND VALID_FROM::DATE <= $END_DATE::DATE
+      AND VALID_TO::DATE >= $START_DATE::DATE
+), HISTORY AS (
+    SELECT *,
+        MAX(VALID_TO) OVER (
+            PARTITION BY MEMBER_ID, ACCOUNT_ID
+            ORDER BY VALID_FROM, VALID_TO, LIFECYCLE_STATUS_CODE
+            ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING
+        ) AS PREV_MAX_TO
+    FROM VERSIONS
+)
+SELECT
+    CASE
+        WHEN PREV_MAX_TO IS NULL THEN 'FIRST_OBSERVED'
+        WHEN VALID_FROM = PREV_MAX_TO THEN 'CONTINUOUS'
+        WHEN VALID_FROM > PREV_MAX_TO THEN 'GAP'
+        ELSE 'OVERLAP'
+    END AS INTERVAL_STATUS,
+    COUNT(*) AS RECORD_COUNT
+FROM HISTORY
+GROUP BY 1
+ORDER BY 2 DESC;
+
+WHY / INTERPRETATION:
+Under exclusive-end semantics, consecutive versions should meet at the
+same timestamp. Gaps mean unobserved status; overlaps may indicate
+conflicting versions or an incorrect key. The running MAX also handles
+nested intervals. For nonzero anomalies, inspect the HISTORY rows for
+individual accounts (replace final SELECT with SELECT * FROM HISTORY
+WHERE VALID_FROM <> PREV_MAX_TO LIMIT 100). In particular, resolve OP
+versus CL/-1 overlaps before constructing ownership. Do not blindly
+union OP records when conflicting versions exist.
+
+VALIDATION GATE (before relying on Step 3):
+Confirm with source owners: OP/CL/-1 meanings, stable account key,
+actual test-account filter, validity inclusivity and timestamp timezone,
+and whether validity is business-effective or data availability time.
+Confirm that Saturday is covered by existing versions and whether
+Saturday changes arrive later. No need to repeat the weekday frequency
+query if the missing Saturday pattern is already established. Historical
+backfills/corrections must not be treated as known at an earlier cutoff.
+If these are unresolved, run the following as an exploratory pilot only.
+
+STEP 2 - CREATE ACTIVE MEMBERSHIP PERIODS
+======================================================================
+
+2A. Validate weekly Demographics snapshots
+-----------------------------------------
+
+SELECT
+    SNAPSHOT_DATE::DATE AS SNAPSHOT_DATE,
+    DAYNAME(SNAPSHOT_DATE::DATE) AS DAY_OF_WEEK,
+    COUNT(*) AS RECORD_COUNT,
+    COUNT(DISTINCT MEMBER_ID) AS UNIQUE_MEMBERS,
+    COUNT_IF(MEMBER_ID IS NULL) AS NULL_MEMBER_ROWS,
+    COUNT_IF(STATUS_CODE IS NULL) AS NULL_STATUS_ROWS
+FROM DEMOGRAPHICS
+WHERE SNAPSHOT_DATE::DATE BETWEEN
+    DATEADD('day', -6, $START_DATE::DATE) AND $END_DATE::DATE
+GROUP BY 1, 2
+ORDER BY 1;
+
+WHY / INTERPRETATION:
+Expect one snapshot each Friday and a consistent population. Investigate
+missing weeks, null keys/statuses or RECORD_COUNT > UNIQUE_MEMBERS.
+Resolve duplicate member-snapshot records and conflicting statuses before
+building the table. Friday is the confirmed availability date; it must
+also precede the Friday scoring cutoff.
+
+2B. Create ACTIVE_MEMBERS
+-------------------------
+
+CREATE OR REPLACE TEMP TABLE ACTIVE_MEMBERS AS
+SELECT
+    MEMBER_ID,
+    GREATEST(SNAPSHOT_DATE::DATE, $START_DATE::DATE) AS ACTIVE_FROM,
+    LEAST(DATEADD('day', 6, SNAPSHOT_DATE::DATE),
+          $END_DATE::DATE) AS ACTIVE_TO
+FROM DEMOGRAPHICS
+WHERE STATUS_CODE = 'ACTIVE'
+  AND MEMBER_ID IS NOT NULL
+  AND DAYOFWEEKISO(SNAPSHOT_DATE::DATE) = 5
+  AND SNAPSHOT_DATE::DATE BETWEEN
+      DATEADD('day', -6, $START_DATE::DATE) AND $END_DATE::DATE;
+
+WHY / INTERPRETATION:
+Treat each Friday snapshot as applicable through the following Thursday.
+This is a weekly proxy for active membership, not observed daily status.
+Do not carry it forward beyond seven days if a snapshot is missing.
+Both output date boundaries are inclusive and clipped to the pilot.
+
+Example: A active on 6 Nov -> A | 6 Nov | 12 Nov.
+
+STEP 3 - CREATE OPEN ACCOUNT PERIODS
+======================================================================
+
+CREATE OR REPLACE TEMP TABLE CC_OPEN_ACCOUNTS AS
+WITH OPEN_RECORDS AS (
+    SELECT DISTINCT
+        MEMBER_ID,
+        ACCOUNT_ID,
+        GREATEST(
+            VALID_FROM::DATE,
+            COALESCE(ACCOUNT_OPEN_DATE::DATE, VALID_FROM::DATE),
+            $START_DATE::DATE
+        ) AS OPEN_FROM,
+        LEAST(DATEADD('day', -1, VALID_TO::DATE),
+              $END_DATE::DATE) AS OPEN_TO
+    FROM CC_ARRANGEMENT
+    WHERE LIFECYCLE_STATUS_CODE = 'OP'
+      AND TEST_ACCOUNT_FLAG = 0
+      AND MEMBER_ID IS NOT NULL AND ACCOUNT_ID IS NOT NULL
+      AND VALID_FROM IS NOT NULL AND VALID_TO IS NOT NULL
+      AND VALID_FROM < VALID_TO
+      AND VALID_FROM::DATE <= $END_DATE::DATE
+      AND VALID_TO::DATE > $START_DATE::DATE
+)
+SELECT *
+FROM OPEN_RECORDS
+WHERE OPEN_FROM <= OPEN_TO;
+
+WHY / INTERPRETATION:
+Retain only recorded OP intervals, with the account open date as a lower
+bound. Do not infer an OP period from a CL-only record or fill gaps.
+The draft uses VALID_FROM if ACCOUNT_OPEN_DATE is missing; confirm this.
+
+IMPORTANT: The date conversion above assumes an end-of-calendar-day
+cutoff (just before the next midnight) and exclusive VALID_TO timestamps
+in the business timezone. For example, OP ending on 10 Nov means its
+last eligible end-of-day is 9 Nov. If dates are inclusive or the cutoff
+is intraday, change the conversion. Confirm timezone before casting.
+Year 9999 is clipped to END_DATE. Resolve conflicting status versions
+before this step; this query does not resolve them itself.
+
+Example (illustrative window 1-19 Nov):
+    A | 101 | 1 Nov | 9 Nov
+    A | 102 | 8 Nov | 19 Nov
+    B | 103 | 9 Nov | 19 Nov
+
+STEP 4 - MERGE OPEN PERIODS AT MEMBER LEVEL
+======================================================================
+
+CREATE OR REPLACE TEMP TABLE CC_OWNERSHIP AS
+WITH MEMBER_INTERVALS AS (
+    SELECT DISTINCT MEMBER_ID, OPEN_FROM, OPEN_TO
+    FROM CC_OPEN_ACCOUNTS
+), PREVIOUS_PERIOD AS (
+    SELECT *,
+        MAX(OPEN_TO) OVER (
+            PARTITION BY MEMBER_ID
+            ORDER BY OPEN_FROM, OPEN_TO
+            ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING
+        ) AS PREV_MAX_OPEN_TO
+    FROM MEMBER_INTERVALS
+), PERIOD_FLAGS AS (
+    SELECT *,
+        CASE WHEN PREV_MAX_OPEN_TO IS NULL
+               OR OPEN_FROM > DATEADD('day', 1, PREV_MAX_OPEN_TO)
+             THEN 1 ELSE 0 END AS NEW_PERIOD_FLAG
+    FROM PREVIOUS_PERIOD
+), PERIOD_GROUPS AS (
+    SELECT *,
+        SUM(NEW_PERIOD_FLAG) OVER (
+            PARTITION BY MEMBER_ID
+            ORDER BY OPEN_FROM, OPEN_TO
+            ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW
+        ) AS PERIOD_ID
+    FROM PERIOD_FLAGS
+)
+SELECT
+    MEMBER_ID,
+    MIN(OPEN_FROM) AS OWNERSHIP_FROM,
+    MAX(OPEN_TO) AS OWNERSHIP_TO
+FROM PERIOD_GROUPS
+GROUP BY MEMBER_ID, PERIOD_ID;
+
+WHY / INTERPRETATION:
+A member with multiple open cards must appear only once on any date.
+Merge overlapping or consecutive OP intervals, but preserve genuine gaps.
+Example: A's 1-9 Nov and 8-19 Nov periods become 1-19 Nov.
+For B, 1-5 Nov and 10-19 Nov must remain two separate intervals.
+A simple MIN(start)/MAX(end) per member would incorrectly fill the gap.
+Running MAX rather than LAG alone handles nested intervals.
+
+STEP 5 - CONSTRUCT AND VALIDATE ELIGIBILITY
+======================================================================
+
+5A. Intersect active membership with CC ownership
+------------------------------------------------
+
+CREATE OR REPLACE TEMP TABLE CC_ELIGIBILITY AS
+SELECT
+    A.MEMBER_ID,
+    GREATEST(A.ACTIVE_FROM, B.OWNERSHIP_FROM) AS ELIGIBLE_FROM,
+    LEAST(A.ACTIVE_TO, B.OWNERSHIP_TO) AS ELIGIBLE_TO
+FROM ACTIVE_MEMBERS A
+JOIN CC_OWNERSHIP B
+    ON A.MEMBER_ID = B.MEMBER_ID
+   AND A.ACTIVE_FROM <= B.OWNERSHIP_TO
+   AND A.ACTIVE_TO >= B.OWNERSHIP_FROM;
+
+WHY / INTERPRETATION:
+Eligibility starts at the later of the two start dates and ends at the
+earlier of the two end dates. The join retains overlapping periods only.
+
+Example: B active 6-12 Nov, owns a card 9-19 Nov.
+Output: B | 9 Nov | 12 Nov (4 eligible member-days, stored as one row).
+
+5B. Essential grain check and population size
+---------------------------------------------
+
+WITH CHECKS AS (
+    SELECT *,
+        MAX(ELIGIBLE_TO) OVER (
+            PARTITION BY MEMBER_ID
+            ORDER BY ELIGIBLE_FROM, ELIGIBLE_TO
+            ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING
+        ) AS PREV_MAX_TO
+    FROM CC_ELIGIBILITY
+)
+SELECT
+    COALESCE(COUNT_IF(ELIGIBLE_FROM IS NULL OR ELIGIBLE_TO IS NULL
+        OR ELIGIBLE_FROM > ELIGIBLE_TO
+        OR ELIGIBLE_FROM <= PREV_MAX_TO), 0) AS INVALID_OR_OVERLAPPING_PERIODS,
+    COUNT(*) AS TOTAL_PERIODS,
+    COUNT(DISTINCT MEMBER_ID) AS UNIQUE_MEMBERS,
+    SUM(DATEDIFF('day', ELIGIBLE_FROM, ELIGIBLE_TO) + 1)
+        AS TOTAL_ELIGIBLE_MEMBER_DAYS
+FROM CHECKS;
+
+WHY / INTERPRETATION:
+Expected INVALID_OR_OVERLAPPING_PERIODS: 0; also confirm the table is
+nonempty. Stop and investigate nonzero results. Overlaps would double-count member-days and labels.
+Only after this check passes, TOTAL_ELIGIBLE_MEMBER_DAYS represents the
+logical number of daily observations in the compressed table, and can
+later serve as the denominator for event rate and sampling.
+
+STEP 6 - COMPARE WITH EXISTING WEEKLY ELIGIBILITY
+======================================================================
+
+6A. Compare populations on a shared weekly snapshot date
+--------------------------------------------------------
+
+SET CHECK_DATE = '2026-10-03';
+
+WITH OLD_POP AS (
+    SELECT DISTINCT MEMBER_ID
+    FROM CC_BASE_POP
+    WHERE POP_DATE = $CHECK_DATE::DATE
+      AND MEMBER_ID IS NOT NULL
+), NEW_POP AS (
+    SELECT MEMBER_ID
+    FROM CC_ELIGIBILITY
+    WHERE $CHECK_DATE::DATE BETWEEN ELIGIBLE_FROM AND ELIGIBLE_TO
+)
+SELECT
+    COUNT(O.MEMBER_ID) AS OLD_POPULATION,
+    COUNT(N.MEMBER_ID) AS NEW_POPULATION,
+    COUNT_IF(O.MEMBER_ID IS NOT NULL AND N.MEMBER_ID IS NOT NULL)
+        AS COMMON_MEMBERS,
+    COUNT_IF(O.MEMBER_ID IS NOT NULL AND N.MEMBER_ID IS NULL)
+        AS OLD_ONLY,
+    COUNT_IF(O.MEMBER_ID IS NULL AND N.MEMBER_ID IS NOT NULL)
+        AS NEW_ONLY
+FROM OLD_POP O
+FULL OUTER JOIN NEW_POP N ON O.MEMBER_ID = N.MEMBER_ID;
+
+WHY / INTERPRETATION:
+Compare the same Saturday date and equivalent membership/ownership
+criteria. Run on several Saturdays in the pilot. Investigate OLD_ONLY
+(missing history, unknown status, source definition differences) and
+NEW_ONLY (ownership differences or source timing). Neither source is
+automatically ground truth. Use PROD_MEMBERS and, if verified suitable,
+DAILY_BALANCE to investigate discrepancies, not as mandatory joins.
+
+6B. Compare positive member-day coverage
+---------------------------------------
+
+-- Assumes CC_TASKS_ELIGIBILITY contains ALL task observations, including
+-- ineligible ones, with a consistent 0/1 flag per member-ASOF date.
+-- Verify that its task scope, AS_OF_DATE definition, complete target
+-- dates and historical population match the intended comparison.
+
+WITH POSITIVES AS (
+    SELECT
+        MEMBER_ID,
+        AS_OF_DATE::DATE AS ASOF_DATE,
+        MAX(ELIGIBLE_FLAG) AS OLD_ELIGIBLE
+    FROM CC_TASKS_ELIGIBILITY
+    WHERE AS_OF_DATE::DATE BETWEEN
+          $START_DATE::DATE AND $END_DATE::DATE
+      AND MEMBER_ID IS NOT NULL
+    GROUP BY 1, 2
+), COMPARISON AS (
+    SELECT P.*,
+        IFF(E.MEMBER_ID IS NOT NULL, 1, 0) AS NEW_ELIGIBLE
+    FROM POSITIVES P
+    LEFT JOIN CC_ELIGIBILITY E
+      ON P.MEMBER_ID = E.MEMBER_ID
+     AND P.ASOF_DATE BETWEEN E.ELIGIBLE_FROM AND E.ELIGIBLE_TO
+)
+SELECT
+    COUNT(*) AS TOTAL_POSITIVE_MEMBER_DAYS,
+    SUM(OLD_ELIGIBLE) AS OLD_COVERED,
+    SUM(NEW_ELIGIBLE) AS NEW_COVERED,
+    ROUND(100.0 * SUM(OLD_ELIGIBLE) / NULLIF(COUNT(*), 0), 2)
+        AS OLD_COVERAGE_PCT,
+    ROUND(100.0 * SUM(NEW_ELIGIBLE) / NULLIF(COUNT(*), 0), 2)
+        AS NEW_COVERAGE_PCT,
+    COUNT_IF(OLD_ELIGIBLE = 0 AND NEW_ELIGIBLE = 1)
+        AS NEWLY_CAPTURED,
+    COUNT_IF(OLD_ELIGIBLE = 1 AND NEW_ELIGIBLE = 0)
+        AS PREVIOUSLY_CAPTURED_LOST
+FROM COMPARISON;
+
+WHY / INTERPRETATION:
+Measure eligibility coverage at the deduplicated positive member-ASOF
+level (ASOF_DATE = TASK_DATE - 1 day). The prior reported 92% is a
+historical reference, not necessarily the pilot's baseline.
+Example: old covers 92/100; new covers 96/100; 6 gained and 2 lost.
+Investigate both gains and losses. Higher coverage does not establish
+correct eligibility. If the old table lacks all positives or has mixed
+flags, rebuild a common positive reference from RAW_TASKS before use.
+
+END OF ELIGIBILITY WORKFLOW
+======================================================================
+The four intermediate tables are ACTIVE_MEMBERS, CC_OPEN_ACCOUNTS,
+CC_OWNERSHIP and CC_ELIGIBILITY. No daily population is materialized.
+Benchmark runtime, bytes scanned and join expansion on the pilot before
+scaling. The full history is still relevant for source diagnostics;
+profile or batch those checks if expensive. No SQL was executed on the
+actual warehouse, and no source validation results are assumed.
+
+NEXT (not included): construct eligible positives, define observation
+sampling/splits, sample negatives and produce the four-column model base.
