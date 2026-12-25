@@ -1,0 +1,476 @@
+-- SAMPLED POPULATION CONSTRUCTION | SNOWFLAKE SQL
+-- Run step by step in one session, using a scratch schema.
+--
+-- INPUTS (replace names/columns with your actual ones):
+--   CC_ELIGIBILITY_V2: MEMBER_ID, ELIGIBLE_FROM, ELIGIBLE_TO
+--   RAW_TASKS: MEMBER_ID, ASOF_DATE, TASK_DATE, TASK_NAME
+--
+-- ASSUMPTIONS:
+--   Eligibility periods are inclusive, valid and non-overlapping per member.
+--   RAW_TASKS already contains only the desired task domain.
+--   Keep ALL task names, including account-opening tasks.
+--   ASOF_DATE = TASK_DATE - 1 day. Do not subtract a day again.
+--   TARGET_1D = 1 if at least one task occurred on ASOF_DATE + 1.
+--   A positive must be eligible on ASOF_DATE, regardless of task type.
+--   Retain all eligible positive member-days.
+--   Sample negatives without replacement to reach 20% event rate by split.
+--   Use an approximately 85% / 5% / 10% member-level development split.
+--   Reserve future months for separate, natural-prevalence OOT evaluation.
+--
+-- OUTPUTS:
+--   SAMPLED_POPULATION: MEMBER_ID, ASOF_DATE, TARGET_1D, SPLIT
+--   ELIGIBLE_TASK_MAP: MEMBER_ID, ASOF_DATE, TASK_DATE, TASK_NAME, SPLIT
+--
+-- Candidate implementation; not executed on your Snowflake warehouse.
+-- No source tables are modified.
+
+
+-- ============================================================
+-- STEP 0: MODELING PERIOD AND BASIC TASK-DATE CHECK
+-- ============================================================
+-- Last complete TASK_DATE is November 30, hence final ASOF_DATE
+-- is November 29. Confirm coverage across all dates/channels.
+SET START_DATE = '2026-05-01';
+SET END_DATE   = '2026-11-29';
+
+SELECT
+    MIN(TASK_DATE::DATE) AS FIRST_TASK_DATE,
+    MAX(TASK_DATE::DATE) AS LAST_TASK_DATE,
+    MIN(ASOF_DATE::DATE) AS FIRST_ASOF_DATE,
+    MAX(ASOF_DATE::DATE) AS LAST_ASOF_DATE,
+    COALESCE(COUNT_IF(
+        ASOF_DATE IS NULL
+        OR TASK_DATE IS NULL
+        OR ASOF_DATE::DATE <> DATEADD(DAY, -1, TASK_DATE::DATE)
+    ), 0) AS INVALID_DATE_ALIGNMENT,
+    COALESCE(COUNT_IF(
+        MEMBER_ID IS NULL OR TASK_NAME IS NULL
+    ), 0) AS MISSING_MEMBER_OR_TASK
+FROM RAW_TASKS;
+
+-- Inspect the result. Resolve missing identifiers/tasks and date alignment
+-- issues before proceeding. Min/max alone do not prove source completeness.
+-- If the last complete TASK_DATE changes, revise END_DATE accordingly.
+
+
+-- ============================================================
+-- STEP 1: CLIP ELIGIBILITY AND ASSIGN MEMBER-LEVEL SPLITS
+-- ============================================================
+-- Every eligibility period for the same member gets the same split.
+-- The string seed makes the hash-based assignment reproducible
+-- for unchanged inputs and consistent member-ID data types.
+
+CREATE OR REPLACE TEMP TABLE ELIGIBILITY_SPLIT AS
+WITH BASE AS (
+    SELECT
+        MEMBER_ID,
+        GREATEST(ELIGIBLE_FROM::DATE, $START_DATE::DATE)
+            AS ELIGIBLE_FROM,
+        LEAST(ELIGIBLE_TO::DATE, $END_DATE::DATE)
+            AS ELIGIBLE_TO,
+        ABS(MOD(HASH(MEMBER_ID, 'SPLIT_V1'), 100))
+            AS BUCKET
+    FROM CC_ELIGIBILITY_V2
+    WHERE ELIGIBLE_FROM::DATE <= $END_DATE::DATE
+      AND ELIGIBLE_TO::DATE >= $START_DATE::DATE
+)
+SELECT
+    MEMBER_ID,
+    ELIGIBLE_FROM,
+    ELIGIBLE_TO,
+    CASE
+        WHEN BUCKET < 85 THEN 'TRAIN'
+        WHEN BUCKET < 90 THEN 'VAL'
+        ELSE 'TEST'
+    END AS SPLIT
+FROM BASE;
+
+-- Check the approximate member-level split and count represented days.
+SELECT
+    SPLIT,
+    COUNT(DISTINCT MEMBER_ID) AS UNIQUE_MEMBERS,
+    COUNT(*) AS ELIGIBILITY_PERIODS,
+    SUM(DATEDIFF(DAY, ELIGIBLE_FROM, ELIGIBLE_TO) + 1)
+        AS ELIGIBLE_MEMBER_DAYS
+FROM ELIGIBILITY_SPLIT
+GROUP BY SPLIT
+ORDER BY SPLIT;
+
+
+-- ============================================================
+-- STEP 2: PREPARE ALL IN-SCOPE TASKS
+-- ============================================================
+-- No task-name exclusions. Preserve multiple different tasks
+-- performed by the same member on the same day.
+-- Expected grain: one row per MEMBER_ID, ASOF_DATE, TASK_NAME
+-- (TASK_DATE is determined by ASOF_DATE).
+
+CREATE OR REPLACE TEMP TABLE TASKS_IN_SCOPE AS
+SELECT DISTINCT
+    MEMBER_ID,
+    ASOF_DATE::DATE AS ASOF_DATE,
+    TASK_DATE::DATE AS TASK_DATE,
+    TASK_NAME
+FROM RAW_TASKS
+WHERE ASOF_DATE::DATE BETWEEN $START_DATE::DATE AND $END_DATE::DATE
+  AND MEMBER_ID IS NOT NULL
+  AND TASK_NAME IS NOT NULL;
+
+
+-- ============================================================
+-- STEP 3: MAP TASKS TO ELIGIBLE MEMBER-DAYS
+-- ============================================================
+-- Only tasks whose ASOF_DATE falls within an eligibility period
+-- can contribute to the modeling target.
+-- Preserve this mapping for future task-level/multilabel modeling.
+
+CREATE OR REPLACE TEMP TABLE ELIGIBLE_TASK_MAP AS
+SELECT DISTINCT
+    T.MEMBER_ID,
+    T.ASOF_DATE,
+    T.TASK_DATE,
+    T.TASK_NAME,
+    E.SPLIT
+FROM TASKS_IN_SCOPE T
+INNER JOIN ELIGIBILITY_SPLIT E
+    ON T.MEMBER_ID = E.MEMBER_ID
+   AND T.ASOF_DATE BETWEEN E.ELIGIBLE_FROM AND E.ELIGIBLE_TO;
+
+-- Coverage: compare distinct positive member-days before/after eligibility.
+SELECT
+    R.RAW_POSITIVE_DAYS,
+    E.ELIGIBLE_POSITIVE_DAYS,
+    R.RAW_POSITIVE_DAYS - E.ELIGIBLE_POSITIVE_DAYS
+        AS EXCLUDED_POSITIVE_DAYS,
+    100.0 * E.ELIGIBLE_POSITIVE_DAYS
+        / NULLIF(R.RAW_POSITIVE_DAYS, 0) AS COVERAGE_PCT
+FROM (
+    SELECT COUNT(DISTINCT MEMBER_ID, ASOF_DATE) AS RAW_POSITIVE_DAYS
+    FROM TASKS_IN_SCOPE
+) R
+CROSS JOIN (
+    SELECT COUNT(DISTINCT MEMBER_ID, ASOF_DATE) AS ELIGIBLE_POSITIVE_DAYS
+    FROM ELIGIBLE_TASK_MAP
+) E;
+
+-- Optional: inspect coverage for each task, including account opening.
+-- Account-opening tasks are retained in scope, but a member not eligible
+-- on the preceding ASOF_DATE still cannot enter the modeling population.
+/*
+WITH RAW_COUNTS AS (
+    SELECT TASK_NAME, COUNT(*) AS RAW_TASK_DAYS
+    FROM TASKS_IN_SCOPE
+    GROUP BY TASK_NAME
+),
+ELIGIBLE_COUNTS AS (
+    SELECT TASK_NAME, COUNT(*) AS ELIGIBLE_TASK_DAYS
+    FROM ELIGIBLE_TASK_MAP
+    GROUP BY TASK_NAME
+)
+SELECT
+    R.TASK_NAME,
+    R.RAW_TASK_DAYS,
+    COALESCE(E.ELIGIBLE_TASK_DAYS, 0) AS ELIGIBLE_TASK_DAYS,
+    100.0 * COALESCE(E.ELIGIBLE_TASK_DAYS, 0)
+        / NULLIF(R.RAW_TASK_DAYS, 0) AS COVERAGE_PCT
+FROM RAW_COUNTS R
+LEFT JOIN ELIGIBLE_COUNTS E
+    ON R.TASK_NAME = E.TASK_NAME
+ORDER BY COVERAGE_PCT;
+*/
+
+
+-- ============================================================
+-- STEP 4: CREATE BINARY POSITIVES
+-- ============================================================
+-- Multiple tasks on one member-day become a single positive.
+-- The corresponding task names remain in ELIGIBLE_TASK_MAP.
+
+CREATE OR REPLACE TEMP TABLE POSITIVE_POPULATION AS
+SELECT DISTINCT
+    MEMBER_ID,
+    ASOF_DATE,
+    1 AS TARGET_1D,
+    SPLIT
+FROM ELIGIBLE_TASK_MAP;
+
+
+-- ============================================================
+-- STEP 5: CALCULATE THE NATURAL EVENT RATE AND SAMPLING QUOTAS
+-- ============================================================
+-- Total eligible days = sum of inclusive eligibility durations.
+-- Available negatives = eligible days - positive days.
+-- Desired event rate = 20% = P / (P + N), therefore N = 4 * P.
+-- No daily population expansion is needed for these counts.
+
+CREATE OR REPLACE TEMP TABLE SAMPLING_PLAN AS
+WITH TOTAL_POP AS (
+    SELECT
+        SPLIT,
+        SUM(DATEDIFF(DAY, ELIGIBLE_FROM, ELIGIBLE_TO) + 1)
+            AS ELIGIBLE_DAYS
+    FROM ELIGIBILITY_SPLIT
+    GROUP BY SPLIT
+),
+POS AS (
+    SELECT
+        SPLIT,
+        COUNT(*) AS POSITIVE_DAYS
+    FROM POSITIVE_POPULATION
+    GROUP BY SPLIT
+),
+BASE AS (
+    SELECT
+        T.SPLIT,
+        T.ELIGIBLE_DAYS,
+        COALESCE(P.POSITIVE_DAYS, 0) AS POSITIVE_DAYS
+    FROM TOTAL_POP T
+    LEFT JOIN POS P ON T.SPLIT = P.SPLIT
+)
+SELECT
+    *,
+    ELIGIBLE_DAYS - POSITIVE_DAYS AS AVAILABLE_NEGATIVES,
+    100.0 * POSITIVE_DAYS / NULLIF(ELIGIBLE_DAYS, 0)
+        AS NATURAL_EVENT_RATE_PCT,
+    4 * POSITIVE_DAYS AS REQUIRED_NEGATIVES,
+    5 * POSITIVE_DAYS AS FINAL_SAMPLE_SIZE,
+    CASE
+        WHEN POSITIVE_DAYS = 0 THEN 'NO_POSITIVES'
+        WHEN 4 * POSITIVE_DAYS > ELIGIBLE_DAYS - POSITIVE_DAYS
+            THEN 'INSUFFICIENT_NEGATIVES'
+        ELSE 'READY'
+    END AS SAMPLE_STATUS
+FROM BASE;
+
+SELECT * FROM SAMPLING_PLAN ORDER BY SPLIT;
+
+-- Inspect before continuing: all three splits should be present and READY.
+-- If natural prevalence exceeds 20%, the requested rate cannot be achieved
+-- by retaining all positives and undersampling negatives.
+-- Review FINAL_SAMPLE_SIZE and warehouse capacity before sampling.
+
+
+-- ============================================================
+-- STEP 6: BUILD THE SMALL DAILY DATE SPINE
+-- ============================================================
+-- Generates all calendar dates in the modeling period.
+-- The 366-row generator supports a period up to 366 days.
+-- Increase its constant if extending to a longer period.
+
+CREATE OR REPLACE TEMP TABLE DATE_SPINE AS
+WITH DATES AS (
+    SELECT
+        DATEADD(
+            DAY,
+            ROW_NUMBER() OVER (ORDER BY SEQ4()) - 1,
+            $START_DATE::DATE
+        )::DATE AS ASOF_DATE
+    FROM TABLE(GENERATOR(ROWCOUNT => 366))
+)
+SELECT ASOF_DATE
+FROM DATES
+WHERE ASOF_DATE <= $END_DATE::DATE;
+
+-- Actual and expected counts must agree.
+SELECT
+    COUNT(*) AS ACTUAL_DATE_COUNT,
+    DATEDIFF(DAY, $START_DATE::DATE, $END_DATE::DATE) + 1
+        AS EXPECTED_DATE_COUNT,
+    MIN(ASOF_DATE) AS MIN_ASOF_DATE,
+    MAX(ASOF_DATE) AS MAX_ASOF_DATE
+FROM DATE_SPINE;
+
+
+-- ============================================================
+-- STEP 7: SAMPLE NEGATIVES AT MEMBER-DAY GRAIN
+-- ============================================================
+-- 1. Join eligibility intervals to calendar dates.
+-- 2. Use a reproducible hash filter to retain a pseudorandom set
+--    of candidate member-days (20% buffer over the negative quota).
+-- 3. Remove all known positive member-days with NOT EXISTS.
+-- 4. Rank remaining candidates within each split.
+-- 5. Retain exactly the required number of negatives, if sufficient.
+--
+-- Every eligible negative member-day has approximately equal inclusion
+-- probability within its split. No restriction to positive-event dates
+-- or historically task-active members.
+--
+-- This query logically expands the eligible member-days but does not
+-- persist the full expanded population. Monitor warehouse performance.
+
+CREATE OR REPLACE TEMP TABLE NEGATIVE_SAMPLE AS
+WITH CANDIDATES AS (
+    SELECT
+        E.MEMBER_ID,
+        D.ASOF_DATE,
+        E.SPLIT,
+        S.REQUIRED_NEGATIVES
+    FROM ELIGIBILITY_SPLIT E
+    INNER JOIN DATE_SPINE D
+        ON D.ASOF_DATE BETWEEN E.ELIGIBLE_FROM AND E.ELIGIBLE_TO
+    INNER JOIN SAMPLING_PLAN S
+        ON E.SPLIT = S.SPLIT
+    WHERE S.SAMPLE_STATUS = 'READY'
+      AND ABS(MOD(
+            HASH(E.MEMBER_ID, D.ASOF_DATE, 'NEG_SAMPLE_V1'),
+            1000000000
+          )) < LEAST(
+            1000000000,
+            CEIL(
+                1.2 * 1000000000 * S.REQUIRED_NEGATIVES
+                / NULLIF(S.AVAILABLE_NEGATIVES, 0)
+            )
+          )
+      AND NOT EXISTS (
+          SELECT 1
+          FROM POSITIVE_POPULATION P
+          WHERE P.MEMBER_ID = E.MEMBER_ID
+            AND P.ASOF_DATE = D.ASOF_DATE
+      )
+)
+SELECT
+    MEMBER_ID,
+    ASOF_DATE,
+    0 AS TARGET_1D,
+    SPLIT
+FROM CANDIDATES
+QUALIFY ROW_NUMBER() OVER (
+    PARTITION BY SPLIT
+    ORDER BY
+        HASH(MEMBER_ID, ASOF_DATE, 'NEG_RANK_V1'),
+        MEMBER_ID,
+        ASOF_DATE
+) <= REQUIRED_NEGATIVES;
+
+-- Exact quota check. Every NEGATIVE_SHORTFALL must be zero.
+SELECT
+    S.SPLIT,
+    S.REQUIRED_NEGATIVES,
+    COALESCE(N.ACTUAL_NEGATIVES, 0) AS ACTUAL_NEGATIVES,
+    S.REQUIRED_NEGATIVES - COALESCE(N.ACTUAL_NEGATIVES, 0)
+        AS NEGATIVE_SHORTFALL
+FROM SAMPLING_PLAN S
+LEFT JOIN (
+    SELECT SPLIT, COUNT(*) AS ACTUAL_NEGATIVES
+    FROM NEGATIVE_SAMPLE
+    GROUP BY SPLIT
+) N ON S.SPLIT = N.SPLIT
+ORDER BY S.SPLIT;
+
+-- If a READY split has a shortfall, increase the 1.2 multiplier
+-- and rerun Step 7 until quotas are met. A cutoff of 100% removes
+-- the prefilter entirely. Do not continue if quotas are unmet.
+
+
+-- ============================================================
+-- STEP 8: UNION POSITIVES AND NEGATIVES
+-- ============================================================
+
+CREATE OR REPLACE TEMP TABLE SAMPLED_POPULATION AS
+SELECT MEMBER_ID, ASOF_DATE, TARGET_1D, SPLIT
+FROM POSITIVE_POPULATION
+UNION ALL
+SELECT MEMBER_ID, ASOF_DATE, TARGET_1D, SPLIT
+FROM NEGATIVE_SAMPLE;
+
+
+-- ============================================================
+-- STEP 9: FINAL VALIDATION
+-- ============================================================
+
+-- 9A: Expected event rate = 20% in every split and overall.
+SELECT
+    COALESCE(SPLIT, 'TOTAL') AS SPLIT,
+    COUNT(*) AS TOTAL_RECORDS,
+    COUNT(DISTINCT MEMBER_ID) AS UNIQUE_MEMBERS,
+    SUM(TARGET_1D) AS POSITIVES,
+    COUNT(*) - SUM(TARGET_1D) AS NEGATIVES,
+    100.0 * AVG(TARGET_1D) AS EVENT_RATE_PCT
+FROM SAMPLED_POPULATION
+GROUP BY GROUPING SETS ((SPLIT), ());
+
+-- 9B: Expected duplicates = 0.
+SELECT
+    COUNT(*) AS TOTAL_RECORDS,
+    COUNT(DISTINCT MEMBER_ID, ASOF_DATE) AS UNIQUE_RECORDS,
+    COUNT(*) - COUNT(DISTINCT MEMBER_ID, ASOF_DATE) AS DUPLICATES
+FROM SAMPLED_POPULATION;
+
+-- 9C: Expected members in multiple splits = 0.
+SELECT COUNT(*) AS MEMBERS_IN_MULTIPLE_SPLITS
+FROM (
+    SELECT MEMBER_ID
+    FROM SAMPLED_POPULATION
+    GROUP BY MEMBER_ID
+    HAVING COUNT(DISTINCT SPLIT) > 1
+);
+
+-- 9D: Expected missing positives = 0.
+SELECT COUNT(*) AS MISSING_POSITIVES
+FROM POSITIVE_POPULATION P
+WHERE NOT EXISTS (
+    SELECT 1
+    FROM SAMPLED_POPULATION S
+    WHERE S.MEMBER_ID = P.MEMBER_ID
+      AND S.ASOF_DATE = P.ASOF_DATE
+      AND S.TARGET_1D = 1
+      AND S.SPLIT = P.SPLIT
+);
+
+-- 9E: Expected sampled negatives matching known positives = 0.
+SELECT COUNT(*) AS MISLABELED_NEGATIVES
+FROM NEGATIVE_SAMPLE N
+INNER JOIN POSITIVE_POPULATION P
+    ON N.MEMBER_ID = P.MEMBER_ID
+   AND N.ASOF_DATE = P.ASOF_DATE;
+
+
+-- ============================================================
+-- STEP 10: PERSIST OUTPUT TABLES AFTER ALL CHECKS PASS
+-- ============================================================
+-- These statements create new tables. Select your approved schema and
+-- versioned names first. They fail if a same-named table already exists.
+-- Avoid CREATE OR REPLACE for existing permanent tables by default.
+
+CREATE TABLE SAMPLED_POPULATION_FINAL AS
+SELECT MEMBER_ID, ASOF_DATE, TARGET_1D, SPLIT
+FROM SAMPLED_POPULATION;
+
+CREATE TABLE ELIGIBLE_TASK_MAP_FINAL AS
+SELECT MEMBER_ID, ASOF_DATE, TASK_DATE, TASK_NAME, SPLIT
+FROM ELIGIBLE_TASK_MAP;
+
+CREATE TABLE SAMPLING_PLAN_FINAL AS
+SELECT *
+FROM SAMPLING_PLAN;
+
+-- Keep the original eligibility and raw-task tables as inputs.
+-- Optional: persist ELIGIBILITY_SPLIT for reproducibility.
+
+
+-- ============================================================
+-- FUTURE USE: RETRIEVE TASKS FROM THE BINARY SAMPLED POPULATION
+-- ============================================================
+-- Run only when needed. The join intentionally expands positive
+-- member-days with multiple tasks; negatives return NULL TASK_NAME.
+-- For multilabel modeling, pivot or aggregate task names by member-day.
+/*
+SELECT
+    S.MEMBER_ID,
+    S.ASOF_DATE,
+    S.TARGET_1D,
+    S.SPLIT,
+    T.TASK_NAME
+FROM SAMPLED_POPULATION_FINAL S
+LEFT JOIN ELIGIBLE_TASK_MAP_FINAL T
+    ON S.MEMBER_ID = T.MEMBER_ID
+   AND S.ASOF_DATE = T.ASOF_DATE;
+*/
+
+-- OOT NOTE:
+-- Reuse the eligibility and target logic for future periods.
+-- Use a later, completely held-out ASOF period with complete next-day
+-- labels (and updated point-in-time eligibility), assign SPLIT = 'OOT',
+-- and evaluate at natural event prevalence rather than forcing 20%.
+-- The sampled development VAL/TEST metrics alone do not measure real-world
+-- precision, lift, calibration or top-K performance at natural prevalence.
