@@ -474,3 +474,23 @@ LEFT JOIN ELIGIBLE_TASK_MAP_FINAL T
 -- and evaluate at natural event prevalence rather than forcing 20%.
 -- The sampled development VAL/TEST metrics alone do not measure real-world
 -- precision, lift, calibration or top-K performance at natural prevalence.
+
+
+WITH BASE AS (
+    SELECT
+        MEMBER_ID,
+        ASOF_DATE,
+        COUNT(DISTINCT TASK_NAME) AS TASK_COUNT
+    FROM ELIGIBLE_TASK_MAP
+    GROUP BY MEMBER_ID, ASOF_DATE
+)
+SELECT
+    TASK_COUNT,
+    COUNT(*) AS MEMBER_DAYS,
+    COUNT(DISTINCT MEMBER_ID) AS UNIQUE_MEMBERS,
+    ROUND(
+        100.0 * COUNT(*) / SUM(COUNT(*)) OVER (), 2
+    ) AS MEMBER_DAY_PCT
+FROM BASE
+GROUP BY TASK_COUNT
+ORDER BY TASK_COUNT;
